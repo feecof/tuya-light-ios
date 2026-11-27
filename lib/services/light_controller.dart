@@ -1,0 +1,505 @@
+import 'dart:async';
+import 'package:material_ui/material_ui.dart';
+import '../models/light_device_config.dart';
+import '../models/light_presets.dart';
+import '../models/light_state.dart';
+import 'secure_config_store.dart';
+import 'tuya_protocol_client.dart';
+
+/// Coordinates optimistic UI updates, slider debouncing with guaranteed trailing
+/// final commands, DPS reconciliation, and LAN auto-discovery fallback.
+class LightController extends ChangeNotifier {
+  final SecureConfigStore _store;
+  final TuyaBulbClient Function(LightDeviceConfig config) _clientFactory;
+  final Duration debounceDuration;
+
+  LightDeviceConfig? _config;
+  TuyaBulbClient? _client;
+  LightState _state = const LightState();
+
+  Timer? _debounceTimer;
+  Future<void> Function()? _pendingAction;
+  bool _disposed = false;
+  bool _isReconnecting = false;
+
+  LightController({
+    SecureConfigStore? store,
+    TuyaBulbClient Function(LightDeviceConfig config)? clientFactory,
+    this.debounceDuration = const Duration(milliseconds: 110),
+  })  : _store = store ?? SecureConfigStore(),
+        _clientFactory =
+            clientFactory ?? ((cfg) => LiveTuyaBulbClient(config: cfg));
+
+  LightState get state => _state;
+  LightDeviceConfig? get config => _config;
+  bool get hasConfig => _config != null && _config!.localKey.isNotEmpty;
+
+  /// Loads saved encrypted config & preferences and connects immediately if configured.
+  Future<void> initialize() async {
+    final saved = await _store.loadConfig();
+    final coolUnlocked = await _store.loadCoolDaylightUnlocked();
+
+    _state = _state.copyWith(unlockCoolDaylight: coolUnlocked);
+
+    if (saved == null) {
+      _notify();
+      return;
+    }
+
+    await applyDeviceConfig(saved, persistToStore: false);
+  }
+
+  /// Saves a newly imported or edited device config and initiates connection.
+  Future<void> applyDeviceConfig(
+    LightDeviceConfig newConfig, {
+    bool persistToStore = true,
+  }) async {
+    if (persistToStore) {
+      await _store.saveConfig(newConfig);
+    }
+    _config = newConfig;
+    if (_client == null) {
+      _client = _clientFactory(newConfig);
+    } else {
+      _client!.updateConfig(newConfig);
+    }
+
+    _state = _state.copyWith(
+      activeIp: newConfig.ip,
+      connectionStatus: ConnectionStatus.connecting,
+      clearStatusMessage: true,
+    );
+    _notify();
+
+    await refreshStatus(allowDiscoveryFallback: true);
+  }
+
+  Future<void> clearDeviceConfig() async {
+    _debounceTimer?.cancel();
+    _pendingAction = null;
+    await _client?.dispose();
+    _client = null;
+    _config = null;
+    await _store.clearConfig();
+    _state = const LightState();
+    _notify();
+  }
+
+  /// Polls live DPS from the bulb; runs UDP discovery fallback if saved IP times out.
+  Future<void> refreshStatus({bool allowDiscoveryFallback = true}) async {
+    final client = _client;
+    if (client == null || _isReconnecting) return;
+
+    _isReconnecting = true;
+    _state = _state.copyWith(
+      connectionStatus: ConnectionStatus.connecting,
+      clearStatusMessage: true,
+    );
+    _notify();
+
+    try {
+      var snapshot = await client.queryStatus();
+
+      if (snapshot == null && allowDiscoveryFallback) {
+        _state = _state.copyWith(
+          connectionStatus: ConnectionStatus.scanning,
+          statusMessage: 'Searching LAN for Room…',
+        );
+        _notify();
+
+        final discoveredIp = await client.discoverDeviceIp(scanSeconds: 5);
+        if (discoveredIp != null && discoveredIp.isNotEmpty) {
+          final updated = client.config.copyWith(ip: discoveredIp);
+          _config = updated;
+          client.updateConfig(updated);
+          await _store.saveConfig(updated);
+          _state = _state.copyWith(activeIp: discoveredIp);
+          _notify();
+          snapshot = await client.queryStatus();
+        }
+      }
+
+      if (snapshot != null) {
+        _reconcileSnapshot(snapshot);
+      } else {
+        _state = _state.copyWith(
+          connectionStatus: ConnectionStatus.offline,
+          statusMessage: 'No response on LAN (${client.config.ip})',
+        );
+        _notify();
+      }
+    } finally {
+      _isReconnecting = false;
+    }
+  }
+
+  void _reconcileSnapshot(BulbDpsSnapshot snap) {
+    final nextMode = snap.mode == 'colour' ? LightMode.colour : LightMode.white;
+    Color nextBaseColor = _state.baseColor;
+    if (snap.rgb != null && snap.rgb!.length == 3) {
+      final rawColor = Color.fromARGB(
+        255,
+        snap.rgb![0].clamp(0, 255),
+        snap.rgb![1].clamp(0, 255),
+        snap.rgb![2].clamp(0, 255),
+      );
+      final hsv = HSVColor.fromColor(rawColor);
+      if (hsv.saturation > 0.01 || hsv.value > 0.01) {
+        nextBaseColor = hsv.withValue(1.0).toColor();
+      }
+    }
+
+    _state = _state.copyWith(
+      isOn: snap.isOn ?? _state.isOn,
+      mode: snap.mode != null ? nextMode : _state.mode,
+      brightness: snap.brightnessPercent ?? _state.brightness,
+      cctPercent: snap.cctPercent ?? _state.cctPercent,
+      baseColor: nextBaseColor,
+      bulbType: snap.bulbType ?? _state.bulbType,
+      connectionStatus: ConnectionStatus.connected,
+      activeIp: _config?.ip ?? _state.activeIp,
+      clearStatusMessage: true,
+    );
+    _notify();
+  }
+
+  /// Instant optimistic master power toggle.
+  Future<void> togglePower() async {
+    await setPower(!_state.isOn);
+  }
+
+  Future<void> setPower(bool on) async {
+    _cancelPendingDebouncedSend();
+    _state = _state.copyWith(isOn: on);
+    _notify();
+    await _dispatchWithAutoRecovery((client) => client.setPower(on));
+  }
+
+  void setTabMode(LightMode mode) {
+    if (_state.mode == mode && !_state.isCandleAssist) return;
+    if (mode == LightMode.white) {
+      _state = _state.copyWith(
+        mode: LightMode.white,
+        isCandleAssist: false,
+      );
+    } else {
+      _state = _state.copyWith(
+        mode: LightMode.colour,
+        isCandleAssist: false,
+      );
+    }
+    _notify();
+  }
+
+  /// One-touch White preset: powers on automatically and applies CCT or Candle Amber.
+  Future<void> applyWhitePreset(WhitePreset preset) async {
+    _cancelPendingDebouncedSend();
+    if (preset.isRgbAssist && preset.rgbAssist != null) {
+      final base = HSVColor.fromColor(preset.rgbAssist!).withValue(1.0).toColor();
+      _state = _state.copyWith(
+        isOn: true,
+        mode: LightMode.white,
+        isCandleAssist: true,
+        baseColor: base,
+        activePresetId: preset.id,
+      );
+      _notify();
+
+      final scaled = LightColorMath.scaleColorByBrightness(base, _state.brightness);
+      await _dispatchWithAutoRecovery(
+        (client) => client.setColor(
+          r: (scaled.r * 255).round(),
+          g: (scaled.g * 255).round(),
+          b: (scaled.b * 255).round(),
+          ensureOn: true,
+        ),
+      );
+      return;
+    }
+
+    final cct = preset.cctPercent ?? 0;
+    final shouldUnlock = cct > LightPresets.defaultMaxWarmthPercent
+        ? true
+        : _state.unlockCoolDaylight;
+    _state = _state.copyWith(
+      isOn: true,
+      mode: LightMode.white,
+      isCandleAssist: false,
+      cctPercent: cct,
+      activePresetId: preset.id,
+      unlockCoolDaylight: shouldUnlock,
+    );
+    _notify();
+
+    await _dispatchWithAutoRecovery(
+      (client) => client.setWhite(
+        brightnessPercent: _state.brightness,
+        cctPercent: cct,
+        ensureOn: true,
+      ),
+    );
+  }
+
+  /// One-touch Night-Safe RGB preset: powers on automatically and applies RGB color.
+  Future<void> applyRgbPreset(RgbPreset preset) async {
+    _cancelPendingDebouncedSend();
+    final base = HSVColor.fromColor(preset.color).withValue(1.0).toColor();
+    _state = _state.copyWith(
+      isOn: true,
+      mode: LightMode.colour,
+      isCandleAssist: false,
+      baseColor: base,
+      activePresetId: preset.id,
+    );
+    _notify();
+
+    final scaled = LightColorMath.scaleColorByBrightness(base, _state.brightness);
+    await _dispatchWithAutoRecovery(
+      (client) => client.setColor(
+        r: (scaled.r * 255).round(),
+        g: (scaled.g * 255).round(),
+        b: (scaled.b * 255).round(),
+        ensureOn: true,
+      ),
+    );
+  }
+
+  /// Updates master brightness with 110ms debounce during drags + guaranteed final flush.
+  void updateBrightness(int percent, {bool isFinal = false}) {
+    final clamped = percent.clamp(1, 100);
+    _state = _state.copyWith(
+      isOn: true,
+      brightness: clamped,
+    );
+    _notify();
+
+    _scheduleDebouncedSend(
+      isFinal: isFinal,
+      action: () => _sendCurrentLightState(),
+    );
+  }
+
+  /// Step brightness via keyboard shortcuts (Up/Down).
+  void stepBrightness(int delta) {
+    final next = (_state.brightness + delta).clamp(1, 100);
+    updateBrightness(next, isFinal: false);
+  }
+
+  /// Updates white CCT warmth with 110ms debounce during drags + guaranteed final flush.
+  void updateWarmth(int cctPercent, {bool isFinal = false}) {
+    final maxAllowed = _state.unlockCoolDaylight
+        ? 100
+        : LightPresets.defaultMaxWarmthPercent;
+    final clamped = cctPercent.clamp(0, maxAllowed);
+
+    String? matchingPresetId;
+    for (final p in LightPresets.whites) {
+      if (!p.isRgbAssist && p.cctPercent == clamped) {
+        matchingPresetId = p.id;
+        break;
+      }
+    }
+
+    _state = _state.copyWith(
+      isOn: true,
+      mode: LightMode.white,
+      isCandleAssist: false,
+      cctPercent: clamped,
+      activePresetId: matchingPresetId,
+      clearActivePreset: matchingPresetId == null,
+    );
+    _notify();
+
+    _scheduleDebouncedSend(
+      isFinal: isFinal,
+      action: () => _dispatchWithAutoRecovery(
+        (client) => client.setWhite(
+          brightnessPercent: _state.brightness,
+          cctPercent: clamped,
+          ensureOn: true,
+        ),
+      ),
+    );
+  }
+
+  /// Updates manual RGB/HSV color from Spectrum Pad, Hex input, or H/S/RGB sliders.
+  void updateManualColor(Color color, {bool isFinal = false}) {
+    final hsv = HSVColor.fromColor(color);
+    final base = hsv.withValue(1.0).toColor();
+
+    _state = _state.copyWith(
+      isOn: true,
+      mode: LightMode.colour,
+      isCandleAssist: false,
+      baseColor: base,
+      clearActivePreset: true,
+    );
+    _notify();
+
+    _scheduleDebouncedSend(
+      isFinal: isFinal,
+      action: () {
+        final scaled =
+            LightColorMath.scaleColorByBrightness(base, _state.brightness);
+        return _dispatchWithAutoRecovery(
+          (client) => client.setColor(
+            r: (scaled.r * 255).round(),
+            g: (scaled.g * 255).round(),
+            b: (scaled.b * 255).round(),
+            ensureOn: true,
+          ),
+        );
+      },
+    );
+  }
+
+  Future<void> setCoolDaylightUnlocked(bool unlocked) async {
+    await _store.saveCoolDaylightUnlocked(unlocked);
+    var nextCct = _state.cctPercent;
+    if (!unlocked && nextCct > LightPresets.defaultMaxWarmthPercent) {
+      nextCct = LightPresets.defaultMaxWarmthPercent;
+      _state = _state.copyWith(
+        unlockCoolDaylight: false,
+        cctPercent: nextCct,
+        clearActivePreset: true,
+      );
+      _notify();
+      if (_state.mode == LightMode.white && !_state.isCandleAssist && _state.isOn) {
+        await _dispatchWithAutoRecovery(
+          (client) => client.setWhite(
+            brightnessPercent: _state.brightness,
+            cctPercent: nextCct,
+            ensureOn: true,
+          ),
+        );
+      }
+      return;
+    }
+
+    _state = _state.copyWith(unlockCoolDaylight: unlocked);
+    _notify();
+  }
+
+  Future<void> _sendCurrentLightState() {
+    if (_state.mode == LightMode.colour || _state.isCandleAssist) {
+      final scaled = LightColorMath.scaleColorByBrightness(
+        _state.baseColor,
+        _state.brightness,
+      );
+      return _dispatchWithAutoRecovery(
+        (client) => client.setColor(
+          r: (scaled.r * 255).round(),
+          g: (scaled.g * 255).round(),
+          b: (scaled.b * 255).round(),
+          ensureOn: true,
+        ),
+      );
+    }
+
+    return _dispatchWithAutoRecovery(
+      (client) => client.setWhite(
+        brightnessPercent: _state.brightness,
+        cctPercent: _state.cctPercent,
+        ensureOn: true,
+      ),
+    );
+  }
+
+  void _scheduleDebouncedSend({
+    required bool isFinal,
+    required Future<void> Function() action,
+  }) {
+    _pendingAction = action;
+    if (isFinal) {
+      _debounceTimer?.cancel();
+      _debounceTimer = null;
+      final toRun = _pendingAction;
+      _pendingAction = null;
+      if (toRun != null) {
+        unawaited(toRun());
+      }
+      return;
+    }
+
+    _debounceTimer?.cancel();
+    _debounceTimer = Timer(debounceDuration, () {
+      final toRun = _pendingAction;
+      _pendingAction = null;
+      if (toRun != null) {
+        unawaited(toRun());
+      }
+    });
+  }
+
+  void _cancelPendingDebouncedSend() {
+    _debounceTimer?.cancel();
+    _debounceTimer = null;
+    _pendingAction = null;
+  }
+
+  Future<void> _dispatchWithAutoRecovery(
+    Future<bool> Function(TuyaBulbClient client) command,
+  ) async {
+    final client = _client;
+    if (client == null) return;
+
+    var ok = await command(client);
+    if (ok) {
+      if (_state.connectionStatus != ConnectionStatus.connected) {
+        _state = _state.copyWith(
+          connectionStatus: ConnectionStatus.connected,
+          clearStatusMessage: true,
+        );
+        _notify();
+      }
+      return;
+    }
+
+    // Attempt UDP auto-discovery fallback once if command timed out on saved IP.
+    _state = _state.copyWith(
+      connectionStatus: ConnectionStatus.scanning,
+      statusMessage: 'Reconnecting on LAN…',
+    );
+    _notify();
+
+    final discoveredIp = await client.discoverDeviceIp(scanSeconds: 4);
+    if (discoveredIp != null &&
+        discoveredIp.isNotEmpty &&
+        discoveredIp != client.config.ip) {
+      final updated = client.config.copyWith(ip: discoveredIp);
+      _config = updated;
+      client.updateConfig(updated);
+      await _store.saveConfig(updated);
+      _state = _state.copyWith(activeIp: discoveredIp);
+      _notify();
+      ok = await command(client);
+    }
+
+    if (ok) {
+      _state = _state.copyWith(
+        connectionStatus: ConnectionStatus.connected,
+        clearStatusMessage: true,
+      );
+    } else {
+      _state = _state.copyWith(
+        connectionStatus: ConnectionStatus.offline,
+        statusMessage: 'Offline · Tap to retry',
+      );
+    }
+    _notify();
+  }
+
+  void _notify() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _debounceTimer?.cancel();
+    unawaited(_client?.dispose());
+    super.dispose();
+  }
+}

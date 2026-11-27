@@ -1,0 +1,229 @@
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tuya_light/models/light_device_config.dart';
+import 'package:tuya_light/models/light_presets.dart';
+import 'package:tuya_light/models/light_state.dart';
+import 'package:tuya_light/services/light_controller.dart';
+import 'package:tuya_light/services/secure_config_store.dart';
+import 'package:tuya_light/services/tuya_protocol_client.dart';
+
+class _InMemoryStore extends SecureConfigStore {
+  LightDeviceConfig? storedConfig;
+  bool coolUnlocked = false;
+
+  _InMemoryStore({this.storedConfig});
+
+  @override
+  Future<LightDeviceConfig?> loadConfig() async => storedConfig;
+
+  @override
+  Future<void> saveConfig(LightDeviceConfig config) async {
+    storedConfig = config;
+  }
+
+  @override
+  Future<void> clearConfig() async {
+    storedConfig = null;
+  }
+
+  @override
+  Future<bool> loadCoolDaylightUnlocked() async => coolUnlocked;
+
+  @override
+  Future<void> saveCoolDaylightUnlocked(bool unlocked) async {
+    coolUnlocked = unlocked;
+  }
+}
+
+class _FakeTuyaClient implements TuyaBulbClient {
+  @override
+  LightDeviceConfig config;
+
+  BulbDpsSnapshot? nextStatus;
+  String? discoveredIp;
+  bool failCommandsOnInitialIp = false;
+  final List<String> log = [];
+
+  _FakeTuyaClient(this.config);
+
+  @override
+  void updateConfig(LightDeviceConfig next) {
+    config = next;
+  }
+
+  @override
+  Future<BulbDpsSnapshot?> queryStatus() async {
+    log.add('status:${config.ip}');
+    if (failCommandsOnInitialIp && config.ip == '192.168.7.3') {
+      return null;
+    }
+    return nextStatus;
+  }
+
+  @override
+  Future<bool> setPower(bool on) async {
+    log.add('power:$on');
+    return true;
+  }
+
+  @override
+  Future<bool> setWhite({
+    required int brightnessPercent,
+    required int cctPercent,
+    bool ensureOn = true,
+  }) async {
+    log.add('white:$brightnessPercent:$cctPercent:$ensureOn');
+    return true;
+  }
+
+  @override
+  Future<bool> setColor({
+    required int r,
+    required int g,
+    required int b,
+    bool ensureOn = true,
+  }) async {
+    log.add('color:$r,$g,$b:$ensureOn');
+    return true;
+  }
+
+  @override
+  Future<String?> discoverDeviceIp({int scanSeconds = 6}) async {
+    log.add('scan');
+    return discoveredIp;
+  }
+
+  @override
+  Future<void> dispose() async {}
+}
+
+void main() {
+  const testConfig = LightDeviceConfig(
+    name: 'Room',
+    deviceId: 'd7c4b8ba96d5622f0d1t1x',
+    ip: '192.168.7.3',
+    localKey: '0123456789abcdef',
+    version: 3.5,
+  );
+
+  group('LightController', () {
+    test('reconciles initial status and toggles power optimistically', () async {
+      final store = _InMemoryStore(storedConfig: testConfig);
+      late _FakeTuyaClient fake;
+      final controller = LightController(
+        store: store,
+        clientFactory: (cfg) {
+          fake = _FakeTuyaClient(cfg)
+            ..nextStatus = const BulbDpsSnapshot(
+              isOn: false,
+              mode: 'white',
+              brightnessPercent: 45,
+              cctPercent: 26,
+              bulbType: 'B',
+            );
+          return fake;
+        },
+      );
+
+      await controller.initialize();
+      expect(controller.state.connectionStatus, ConnectionStatus.connected);
+      expect(controller.state.isOn, isFalse);
+      expect(controller.state.brightness, 45);
+      expect(controller.state.cctPercent, 26);
+
+      await controller.togglePower();
+      expect(controller.state.isOn, isTrue);
+      expect(fake.log.last, 'power:true');
+      controller.dispose();
+    });
+
+    test('debounces brightness drags and flushes final value immediately', () async {
+      final store = _InMemoryStore(storedConfig: testConfig);
+      late _FakeTuyaClient fake;
+      final controller = LightController(
+        store: store,
+        debounceDuration: const Duration(milliseconds: 80),
+        clientFactory: (cfg) {
+          fake = _FakeTuyaClient(cfg)
+            ..nextStatus = const BulbDpsSnapshot(
+              isOn: true,
+              mode: 'white',
+              brightnessPercent: 50,
+              cctPercent: 14,
+            );
+          return fake;
+        },
+      );
+
+      await controller.initialize();
+      fake.log.clear();
+
+      controller.updateBrightness(60, isFinal: false);
+      controller.updateBrightness(70, isFinal: false);
+      controller.updateBrightness(80, isFinal: false);
+      expect(fake.log, isEmpty);
+      expect(controller.state.brightness, 80);
+
+      controller.updateBrightness(85, isFinal: true);
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      expect(fake.log, ['white:85:14:true']);
+      controller.dispose();
+    });
+
+    test('one-touch Candle Amber applies RGB assist and powers on', () async {
+      final store = _InMemoryStore(storedConfig: testConfig);
+      late _FakeTuyaClient fake;
+      final controller = LightController(
+        store: store,
+        clientFactory: (cfg) {
+          fake = _FakeTuyaClient(cfg)
+            ..nextStatus = const BulbDpsSnapshot(
+              isOn: false,
+              mode: 'white',
+              brightnessPercent: 100,
+              cctPercent: 0,
+            );
+          return fake;
+        },
+      );
+
+      await controller.initialize();
+      fake.log.clear();
+
+      final candle = LightPresets.whites.firstWhere((p) => p.id == 'candle_amber');
+      await controller.applyWhitePreset(candle);
+
+      expect(controller.state.isOn, isTrue);
+      expect(controller.state.isCandleAssist, isTrue);
+      expect(fake.log, ['color:255,147,41:true']);
+      controller.dispose();
+    });
+
+    test('falls back to UDP discovery when saved IP times out', () async {
+      final store = _InMemoryStore(storedConfig: testConfig);
+      late _FakeTuyaClient fake;
+      final controller = LightController(
+        store: store,
+        clientFactory: (cfg) {
+          fake = _FakeTuyaClient(cfg)
+            ..failCommandsOnInitialIp = true
+            ..discoveredIp = '192.168.7.42'
+            ..nextStatus = const BulbDpsSnapshot(
+              isOn: true,
+              mode: 'colour',
+              brightnessPercent: 60,
+              rgb: [255, 107, 43],
+            );
+          return fake;
+        },
+      );
+
+      await controller.initialize();
+      expect(controller.state.connectionStatus, ConnectionStatus.connected);
+      expect(controller.state.activeIp, '192.168.7.42');
+      expect(store.storedConfig?.ip, '192.168.7.42');
+      expect(controller.state.baseColor, const Color(0xFFFF6B2B));
+      controller.dispose();
+    });
+  });
+}
