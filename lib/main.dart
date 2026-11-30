@@ -7,7 +7,7 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
   final controller = LightController();
-  await controller.initialize();
+  await controller.initialize(waitForInitialConnect: false);
 
   DesktopTrayService? trayService;
   if (DesktopTrayService.isSupported) {

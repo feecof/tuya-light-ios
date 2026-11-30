@@ -1,7 +1,6 @@
-import 'dart:io';
 import 'package:flutter/foundation.dart';
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 import '../../models/light_state.dart';
 import '../../services/light_controller.dart';
 import '../widgets/ambient_glow_canvas.dart';
@@ -12,7 +11,7 @@ import '../widgets/tactile_slider.dart';
 import '../widgets/white_presets_panel.dart';
 
 /// Main OLED Night Mode control screen with responsive mobile + desktop layout.
-class HomeScreen extends StatefulWidget {
+class HomeScreen extends StatelessWidget {
   final LightController controller;
   final VoidCallback onOpenSettings;
   final VoidCallback? onHideToTray;
@@ -25,70 +24,27 @@ class HomeScreen extends StatefulWidget {
   });
 
   @override
-  State<HomeScreen> createState() => _HomeScreenState();
-}
-
-class _HomeScreenState extends State<HomeScreen> {
-  final FocusNode _keyboardFocus = FocusNode();
-
-  @override
-  void dispose() {
-    _keyboardFocus.dispose();
-    super.dispose();
-  }
-
-  bool get _isEditingText {
-    final focusContext = FocusManager.instance.primaryFocus?.context;
-    if (focusContext == null) return false;
-    return focusContext.widget is EditableText ||
-        focusContext.findAncestorWidgetOfExactType<EditableText>() != null;
-  }
-
-  KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
-    if (event is! KeyDownEvent) return KeyEventResult.ignored;
-    if (_isEditingText) return KeyEventResult.ignored;
-
-    if (event.logicalKey == LogicalKeyboardKey.space) {
-      widget.controller.togglePower();
-      return KeyEventResult.handled;
-    }
-    if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
-      widget.controller.stepBrightness(5);
-      return KeyEventResult.handled;
-    }
-    if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
-      widget.controller.stepBrightness(-5);
-      return KeyEventResult.handled;
-    }
-    if (event.logicalKey == LogicalKeyboardKey.escape &&
-        widget.onHideToTray != null) {
-      widget.onHideToTray!();
-      return KeyEventResult.handled;
-    }
-    return KeyEventResult.ignored;
-  }
-
-  @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: widget.controller,
+      listenable: controller,
       builder: (context, _) {
-        final s = widget.controller.state;
-        final deviceName = widget.controller.config?.name ?? 'Room';
+        final s = controller.state;
+        final deviceName = controller.config?.name ?? 'Room';
         final activeColor = s.activeVisualColor;
         final isDesktop = !kIsWeb &&
-            (Platform.isWindows || Platform.isMacOS || Platform.isLinux);
+            (defaultTargetPlatform == TargetPlatform.windows ||
+                defaultTargetPlatform == TargetPlatform.macOS ||
+                defaultTargetPlatform == TargetPlatform.linux);
 
-        final subtitle = s.mode == LightMode.colour
+        final modeDetails = s.mode == LightMode.colour
             ? 'Color · ${s.hexCode} · ${s.brightness}%'
             : (s.isCandleAssist
                 ? 'Candle Amber · 2000K · ${s.brightness}%'
                 : 'White · ${s.activeKelvin}K · ${s.brightness}%');
+        final subtitle = s.isOn ? modeDetails : 'Standby · $modeDetails';
 
-        return Focus(
-          focusNode: _keyboardFocus,
-          autofocus: true,
-          onKeyEvent: _handleKeyEvent,
+        return AnnotatedRegion<SystemUiOverlayStyle>(
+          value: SystemUiOverlayStyle.light,
           child: Scaffold(
             backgroundColor: const Color(0xFF0B0C10),
             body: AmbientGlowCanvas(
@@ -104,7 +60,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           maxWidth: wideDesktop ? 820 : 480,
                         ),
                         child: SingleChildScrollView(
-                          padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
+                          padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
@@ -112,17 +68,27 @@ class _HomeScreenState extends State<HomeScreen> {
                                 title: deviceName,
                                 state: s,
                                 isDesktop: isDesktop,
-                                onReconnect: () => widget.controller
-                                    .refreshStatus(allowDiscoveryFallback: true),
-                                onOpenSettings: widget.onOpenSettings,
-                                onHideToTray: widget.onHideToTray,
+                                onReconnect: () => controller.refreshStatus(
+                                  allowDiscoveryFallback: true,
+                                  force: true,
+                                ),
+                                onOpenSettings: onOpenSettings,
+                                onHideToTray: onHideToTray,
+                              ),
+                              _StatusBanner(
+                                status: s.connectionStatus,
+                                message: s.statusMessage,
+                                onRetry: () => controller.refreshStatus(
+                                  allowDiscoveryFallback: true,
+                                  force: true,
+                                ),
                               ),
                               const SizedBox(height: 14),
                               PowerHeroButton(
                                 isOn: s.isOn,
                                 activeColor: activeColor,
                                 subtitle: subtitle,
-                                onToggle: widget.controller.togglePower,
+                                onToggle: controller.togglePower,
                               ),
                               const SizedBox(height: 12),
                               TactileSlider(
@@ -133,10 +99,14 @@ class _HomeScreenState extends State<HomeScreen> {
                                 min: 1,
                                 max: 100,
                                 activeColor: activeColor,
-                                onChanged: (v) => widget.controller
-                                    .updateBrightness(v.round(), isFinal: false),
-                                onChangeEnd: (v) => widget.controller
-                                    .updateBrightness(v.round(), isFinal: true),
+                                onChanged: (v) => controller.updateBrightness(
+                                  v.round(),
+                                  isFinal: false,
+                                ),
+                                onChangeEnd: (v) => controller.updateBrightness(
+                                  v.round(),
+                                  isFinal: true,
+                                ),
                               ),
                               const SizedBox(height: 16),
                               if (wideDesktop)
@@ -148,15 +118,15 @@ class _HomeScreenState extends State<HomeScreen> {
                                         title: 'Whites',
                                         child: WhitePresetsPanel(
                                           state: s,
-                                          onSelectPreset: widget
-                                              .controller.applyWhitePreset,
+                                          onSelectPreset:
+                                              controller.applyWhitePreset,
                                           onWarmthChanged: (v,
                                                   {required isFinal}) =>
-                                              widget.controller.updateWarmth(
+                                              controller.updateWarmth(
                                             v,
                                             isFinal: isFinal,
                                           ),
-                                          onUnlockCoolChanged: widget.controller
+                                          onUnlockCoolChanged: controller
                                               .setCoolDaylightUnlocked,
                                         ),
                                       ),
@@ -168,11 +138,10 @@ class _HomeScreenState extends State<HomeScreen> {
                                         child: ColorPresetsPanel(
                                           state: s,
                                           onSelectPreset:
-                                              widget.controller.applyRgbPreset,
+                                              controller.applyRgbPreset,
                                           onManualColor: (c,
                                                   {required isFinal}) =>
-                                              widget.controller
-                                                  .updateManualColor(
+                                              controller.updateManualColor(
                                             c,
                                             isFinal: isFinal,
                                           ),
@@ -185,50 +154,40 @@ class _HomeScreenState extends State<HomeScreen> {
                                 _ModeSegmentedControl(
                                   mode: s.mode,
                                   activeColor: activeColor,
-                                  onChanged: widget.controller.setTabMode,
+                                  onChanged: controller.setTabMode,
                                 ),
                                 const SizedBox(height: 14),
                                 AnimatedSwitcher(
-                                  duration: const Duration(milliseconds: 180),
+                                  duration: const Duration(milliseconds: 200),
+                                  switchInCurve: Curves.easeOutCubic,
+                                  switchOutCurve: Curves.easeInCubic,
                                   child: s.mode == LightMode.white
                                       ? WhitePresetsPanel(
                                           key: const ValueKey('whites_tab'),
                                           state: s,
-                                          onSelectPreset: widget
-                                              .controller.applyWhitePreset,
+                                          onSelectPreset:
+                                              controller.applyWhitePreset,
                                           onWarmthChanged: (v,
                                                   {required isFinal}) =>
-                                              widget.controller.updateWarmth(
+                                              controller.updateWarmth(
                                             v,
                                             isFinal: isFinal,
                                           ),
-                                          onUnlockCoolChanged: widget.controller
+                                          onUnlockCoolChanged: controller
                                               .setCoolDaylightUnlocked,
                                         )
                                       : ColorPresetsPanel(
                                           key: const ValueKey('colors_tab'),
                                           state: s,
                                           onSelectPreset:
-                                              widget.controller.applyRgbPreset,
+                                              controller.applyRgbPreset,
                                           onManualColor: (c,
                                                   {required isFinal}) =>
-                                              widget.controller
-                                                  .updateManualColor(
+                                              controller.updateManualColor(
                                             c,
                                             isFinal: isFinal,
                                           ),
                                         ),
-                                ),
-                              ],
-                              if (isDesktop) ...[
-                                const SizedBox(height: 16),
-                                const Text(
-                                  'Space: Power · ↑/↓: Brightness · Esc: Minimize to Tray',
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    color: Color(0xFF565D6E),
-                                  ),
                                 ),
                               ],
                             ],
@@ -272,23 +231,29 @@ class _TopHeaderBar extends StatelessWidget {
           child: Row(
             children: [
               Flexible(
-                child: Text(
-                  title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 20,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: -0.3,
-                    color: Color(0xFFF5F7FA),
+                flex: 0,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 160),
+                  child: Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 20,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: -0.3,
+                      color: Color(0xFFF5F7FA),
+                    ),
                   ),
                 ),
               ),
               const SizedBox(width: 10),
-              ConnectionPill(
-                status: state.connectionStatus,
-                activeIp: state.activeIp,
-                onTap: onReconnect,
+              Flexible(
+                child: ConnectionPill(
+                  status: state.connectionStatus,
+                  activeIp: state.activeIp,
+                  onTap: onReconnect,
+                ),
               ),
             ],
           ),
@@ -309,6 +274,91 @@ class _TopHeaderBar extends StatelessWidget {
           onPressed: onOpenSettings,
         ),
       ],
+    );
+  }
+}
+
+class _StatusBanner extends StatelessWidget {
+  final ConnectionStatus status;
+  final String? message;
+  final VoidCallback onRetry;
+
+  const _StatusBanner({
+    required this.status,
+    required this.message,
+    required this.onRetry,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final show = (status == ConnectionStatus.scanning ||
+            status == ConnectionStatus.offline) &&
+        message != null &&
+        message!.isNotEmpty;
+
+    final isScanning = status == ConnectionStatus.scanning;
+    final accent =
+        isScanning ? const Color(0xFF66A3FF) : const Color(0xFFE05D5D);
+
+    return AnimatedSize(
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOutCubic,
+      child: show
+          ? Padding(
+              padding: const EdgeInsets.only(top: 10),
+              child: InkWell(
+                onTap: isScanning ? null : onRetry,
+                borderRadius: BorderRadius.circular(12),
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                  decoration: BoxDecoration(
+                    color: accent.withValues(alpha: 0.1),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: accent.withValues(alpha: 0.28),
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      if (isScanning)
+                        SizedBox(
+                          width: 13,
+                          height: 13,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 1.8,
+                            valueColor: AlwaysStoppedAnimation<Color>(accent),
+                          ),
+                        )
+                      else
+                        Icon(Icons.wifi_off_rounded, size: 15, color: accent),
+                      const SizedBox(width: 9),
+                      Expanded(
+                        child: Text(
+                          message!,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: Color(0xFFDCE1EC),
+                          ),
+                        ),
+                      ),
+                      if (!isScanning)
+                        Text(
+                          'Scan LAN',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                            color: accent,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            )
+          : const SizedBox.shrink(),
     );
   }
 }
@@ -376,39 +426,43 @@ class _SegmentButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: () {
-        HapticFeedback.selectionClick();
-        onTap();
-      },
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 180),
-        padding: const EdgeInsets.symmetric(vertical: 10),
-        decoration: BoxDecoration(
-          color: selected ? const Color(0xFF202430) : Colors.transparent,
-          borderRadius: BorderRadius.circular(12),
-        ),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(
-              icon,
-              size: 16,
-              color: selected ? activeColor : const Color(0xFF7D8596),
-            ),
-            const SizedBox(width: 7),
-            Text(
-              label,
-              style: TextStyle(
-                fontSize: 13.5,
-                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                color: selected
-                    ? const Color(0xFFF5F7FA)
-                    : const Color(0xFF8A92A6),
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () {
+          HapticFeedback.selectionClick();
+          onTap();
+        },
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOutCubic,
+          padding: const EdgeInsets.symmetric(vertical: 10),
+          decoration: BoxDecoration(
+            color: selected ? const Color(0xFF202430) : Colors.transparent,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                icon,
+                size: 16,
+                color: selected ? activeColor : const Color(0xFF7D8596),
               ),
-            ),
-          ],
+              const SizedBox(width: 7),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                  color: selected
+                      ? const Color(0xFFF5F7FA)
+                      : const Color(0xFF8A92A6),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

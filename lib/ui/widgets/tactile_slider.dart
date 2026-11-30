@@ -1,7 +1,8 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 /// Thick, tactile, OLED-friendly horizontal slider for Brightness and Warmth.
-class TactileSlider extends StatelessWidget {
+class TactileSlider extends StatefulWidget {
   final String label;
   final String valueLabel;
   final IconData icon;
@@ -28,10 +29,18 @@ class TactileSlider extends StatelessWidget {
   });
 
   @override
+  State<TactileSlider> createState() => _TactileSliderState();
+}
+
+class _TactileSliderState extends State<TactileSlider> {
+  bool _dragging = false;
+  double? _lastDragValue;
+
+  @override
   Widget build(BuildContext context) {
-    final safeMax = max <= min ? min + 1 : max;
-    final clamped = value.clamp(min, safeMax);
-    final fraction = (clamped - min) / (safeMax - min);
+    final safeMax = widget.max <= widget.min ? widget.min + 1 : widget.max;
+    final clamped = widget.value.clamp(widget.min, safeMax);
+    final fraction = (clamped - widget.min) / (safeMax - widget.min);
 
     return Container(
       padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
@@ -45,10 +54,10 @@ class TactileSlider extends StatelessWidget {
         children: [
           Row(
             children: [
-              Icon(icon, size: 17, color: activeColor),
+              Icon(widget.icon, size: 17, color: widget.activeColor),
               const SizedBox(width: 8),
               Text(
-                label,
+                widget.label,
                 style: const TextStyle(
                   fontSize: 13,
                   fontWeight: FontWeight.w600,
@@ -57,11 +66,11 @@ class TactileSlider extends StatelessWidget {
               ),
               const Spacer(),
               Text(
-                valueLabel,
+                widget.valueLabel,
                 style: TextStyle(
                   fontSize: 13,
                   fontWeight: FontWeight.w700,
-                  color: activeColor,
+                  color: widget.activeColor,
                   fontFeatures: const [FontFeature.tabularFigures()],
                 ),
               ),
@@ -71,70 +80,106 @@ class TactileSlider extends StatelessWidget {
           LayoutBuilder(
             builder: (context, constraints) {
               final width = constraints.maxWidth;
-              void handleDrag(Offset localPos, {required bool isEnd}) {
+              final trackWidth = width > 24 ? width - 24 : 0.0;
+
+              double valueFor(Offset localPos) {
+                if (width <= 0) return clamped;
                 final t = (localPos.dx / width).clamp(0.0, 1.0);
-                final next = min + t * (safeMax - min);
-                if (isEnd) {
-                  onChangeEnd(next);
-                } else {
-                  onChanged(next);
-                }
+                return widget.min + t * (safeMax - widget.min);
               }
 
-              return GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTapDown: (d) => handleDrag(d.localPosition, isEnd: true),
-                onHorizontalDragStart: (d) =>
-                    handleDrag(d.localPosition, isEnd: false),
-                onHorizontalDragUpdate: (d) =>
-                    handleDrag(d.localPosition, isEnd: false),
-                onHorizontalDragEnd: (_) => onChangeEnd(clamped),
-                child: SizedBox(
-                  height: 34,
-                  child: Stack(
-                    alignment: Alignment.centerLeft,
-                    children: [
-                      Container(
-                        height: 18,
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF1D202A),
-                          borderRadius: BorderRadius.circular(10),
-                          gradient: trackGradient,
-                        ),
-                      ),
-                      if (trackGradient == null)
-                        FractionallySizedBox(
-                          widthFactor: fraction.clamp(0.04, 1.0),
-                          child: Container(
-                            height: 18,
-                            decoration: BoxDecoration(
-                              color: activeColor.withValues(alpha: 0.85),
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                          ),
-                        ),
-                      Positioned(
-                        left: (width - 24) * fraction,
-                        child: Container(
-                          width: 24,
-                          height: 24,
+              final thumbLeft = trackWidth * fraction;
+              final fillWidth = (12.0 + thumbLeft).clamp(18.0, width > 18 ? width : 18.0);
+
+              return MouseRegion(
+                cursor: SystemMouseCursors.click,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTapUp: (d) {
+                    HapticFeedback.selectionClick();
+                    final next = valueFor(d.localPosition);
+                    _lastDragValue = next;
+                    widget.onChangeEnd(next);
+                  },
+                  onHorizontalDragStart: (d) {
+                    HapticFeedback.selectionClick();
+                    final next = valueFor(d.localPosition);
+                    setState(() => _dragging = true);
+                    _lastDragValue = next;
+                    widget.onChanged(next);
+                  },
+                  onHorizontalDragUpdate: (d) {
+                    final next = valueFor(d.localPosition);
+                    _lastDragValue = next;
+                    widget.onChanged(next);
+                  },
+                  onHorizontalDragEnd: (_) {
+                    final finalVal = _lastDragValue ?? clamped;
+                    setState(() => _dragging = false);
+                    _lastDragValue = null;
+                    widget.onChangeEnd(finalVal);
+                  },
+                  onHorizontalDragCancel: () {
+                    final finalVal = _lastDragValue ?? clamped;
+                    setState(() => _dragging = false);
+                    _lastDragValue = null;
+                    widget.onChangeEnd(finalVal);
+                  },
+                  child: SizedBox(
+                    height: 34,
+                    child: Stack(
+                      alignment: Alignment.centerLeft,
+                      children: [
+                        Container(
+                          height: 18,
                           decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: const Color(0xFFF6F7FB),
-                            border: Border.all(
-                              color: activeColor,
-                              width: 2.5,
-                            ),
-                            boxShadow: [
-                              BoxShadow(
-                                color: Colors.black.withValues(alpha: 0.55),
-                                blurRadius: 8,
-                              ),
-                            ],
+                            color: const Color(0xFF1D202A),
+                            borderRadius: BorderRadius.circular(10),
+                            gradient: widget.trackGradient,
                           ),
                         ),
-                      ),
-                    ],
+                        if (widget.trackGradient == null)
+                          SizedBox(
+                            width: fillWidth,
+                            height: 18,
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: widget.activeColor.withValues(alpha: 0.85),
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                            ),
+                          ),
+                        Positioned(
+                          left: thumbLeft,
+                          child: AnimatedScale(
+                            scale: _dragging ? 1.15 : 1.0,
+                            duration: const Duration(milliseconds: 120),
+                            curve: Curves.easeOutCubic,
+                            child: Container(
+                              width: 24,
+                              height: 24,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: const Color(0xFFF6F7FB),
+                                border: Border.all(
+                                  color: widget.activeColor,
+                                  width: 2.5,
+                                ),
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: _dragging
+                                        ? widget.activeColor
+                                            .withValues(alpha: 0.45)
+                                        : Colors.black.withValues(alpha: 0.55),
+                                    blurRadius: _dragging ? 12 : 8,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               );

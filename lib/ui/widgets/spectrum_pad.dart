@@ -1,7 +1,9 @@
+import 'dart:math' as math;
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 /// Interactive 2D Hue (horizontal) + Saturation (vertical) Spectrum Pad.
-class SpectrumPad extends StatelessWidget {
+class SpectrumPad extends StatefulWidget {
   final HSVColor selectedHsv;
   final ValueChanged<Color> onColorChanged;
   final ValueChanged<Color> onColorChangeEnd;
@@ -14,10 +16,21 @@ class SpectrumPad extends StatelessWidget {
   });
 
   @override
+  State<SpectrumPad> createState() => _SpectrumPadState();
+}
+
+class _SpectrumPadState extends State<SpectrumPad> {
+  bool _dragging = false;
+  Color? _lastDragColor;
+
+  @override
   Widget build(BuildContext context) {
     return LayoutBuilder(
       builder: (context, constraints) {
-        final size = Size(constraints.maxWidth, 168);
+        final width = constraints.maxWidth.isFinite && constraints.maxWidth > 0
+            ? constraints.maxWidth
+            : 300.0;
+        final size = Size(width, 168);
 
         Color colorAt(Offset pos) {
           final dx = (pos.dx / size.width).clamp(0.0, 1.0);
@@ -27,51 +40,88 @@ class SpectrumPad extends StatelessWidget {
           return HSVColor.fromAHSV(1.0, hue, sat, 1.0).toColor();
         }
 
-        final dotX = (selectedHsv.hue / 360.0).clamp(0.0, 1.0) * size.width;
+        final dotX =
+            (widget.selectedHsv.hue / 360.0).clamp(0.0, 1.0) * size.width;
         final dotY =
-            (1.0 - selectedHsv.saturation).clamp(0.0, 1.0) * size.height;
+            (1.0 - widget.selectedHsv.saturation).clamp(0.0, 1.0) * size.height;
+        final maxLeft = math.max(2.0, size.width - 24.0);
+        final maxTop = math.max(2.0, size.height - 24.0);
+        final previewColor = widget.selectedHsv.withValue(1.0).toColor();
 
-        return GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTapDown: (d) => onColorChangeEnd(colorAt(d.localPosition)),
-          onPanStart: (d) => onColorChanged(colorAt(d.localPosition)),
-          onPanUpdate: (d) => onColorChanged(colorAt(d.localPosition)),
-          onPanEnd: (_) =>
-              onColorChangeEnd(selectedHsv.withValue(1.0).toColor()),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(16),
-            child: SizedBox(
-              width: size.width,
-              height: size.height,
-              child: Stack(
-                children: [
-                  CustomPaint(
-                    size: size,
-                    painter: const _SpectrumPainter(),
-                  ),
-                  Positioned(
-                    left: (dotX - 11).clamp(2.0, size.width - 24.0),
-                    top: (dotY - 11).clamp(2.0, size.height - 24.0),
-                    child: Container(
-                      width: 22,
-                      height: 22,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: selectedHsv.withValue(1.0).toColor(),
-                        border: Border.all(
-                          color: Colors.white,
-                          width: 2.5,
-                        ),
-                        boxShadow: [
-                          BoxShadow(
-                            color: Colors.black.withValues(alpha: 0.65),
-                            blurRadius: 8,
+        return MouseRegion(
+          cursor: SystemMouseCursors.precise,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTapUp: (d) {
+              HapticFeedback.selectionClick();
+              final c = colorAt(d.localPosition);
+              _lastDragColor = c;
+              widget.onColorChangeEnd(c);
+            },
+            onPanStart: (d) {
+              HapticFeedback.selectionClick();
+              final c = colorAt(d.localPosition);
+              setState(() => _dragging = true);
+              _lastDragColor = c;
+              widget.onColorChanged(c);
+            },
+            onPanUpdate: (d) {
+              final c = colorAt(d.localPosition);
+              _lastDragColor = c;
+              widget.onColorChanged(c);
+            },
+            onPanEnd: (_) {
+              final finalColor = _lastDragColor ?? previewColor;
+              setState(() => _dragging = false);
+              _lastDragColor = null;
+              widget.onColorChangeEnd(finalColor);
+            },
+            onPanCancel: () {
+              final finalColor = _lastDragColor ?? previewColor;
+              setState(() => _dragging = false);
+              _lastDragColor = null;
+              widget.onColorChangeEnd(finalColor);
+            },
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(16),
+              child: SizedBox(
+                width: size.width,
+                height: size.height,
+                child: Stack(
+                  children: [
+                    CustomPaint(
+                      size: size,
+                      painter: const _SpectrumPainter(),
+                    ),
+                    Positioned(
+                      left: (dotX - 11).clamp(2.0, maxLeft),
+                      top: (dotY - 11).clamp(2.0, maxTop),
+                      child: AnimatedScale(
+                        scale: _dragging ? 1.16 : 1.0,
+                        duration: const Duration(milliseconds: 120),
+                        curve: Curves.easeOutCubic,
+                        child: Container(
+                          width: 22,
+                          height: 22,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: previewColor,
+                            border: Border.all(
+                              color: Colors.white,
+                              width: 2.5,
+                            ),
+                            boxShadow: [
+                              BoxShadow(
+                                color: Colors.black.withValues(alpha: 0.65),
+                                blurRadius: _dragging ? 12 : 8,
+                              ),
+                            ],
                           ),
-                        ],
+                        ),
                       ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),

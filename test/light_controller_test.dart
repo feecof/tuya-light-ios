@@ -42,6 +42,7 @@ class _FakeTuyaClient implements TuyaBulbClient {
   BulbDpsSnapshot? nextStatus;
   String? discoveredIp;
   bool failCommandsOnInitialIp = false;
+  bool failNextCommand = false;
   final List<String> log = [];
 
   _FakeTuyaClient(this.config);
@@ -62,7 +63,11 @@ class _FakeTuyaClient implements TuyaBulbClient {
 
   @override
   Future<bool> setPower(bool on) async {
-    log.add('power:$on');
+    log.add('power:$on@${config.ip}');
+    if (failNextCommand) {
+      failNextCommand = false;
+      return false;
+    }
     return true;
   }
 
@@ -133,7 +138,7 @@ void main() {
 
       await controller.togglePower();
       expect(controller.state.isOn, isTrue);
-      expect(fake.log.last, 'power:true');
+      expect(fake.log.last, 'power:true@192.168.7.3');
       controller.dispose();
     });
 
@@ -224,6 +229,65 @@ void main() {
       expect(store.storedConfig?.ip, '192.168.7.42');
       expect(controller.state.baseColor, const Color(0xFFFF6B2B));
       controller.dispose();
+    });
+
+    test('relocates and persists IP automatically mid-session when command fails',
+        () async {
+      final store = _InMemoryStore(storedConfig: testConfig);
+      late _FakeTuyaClient fake;
+      final controller = LightController(
+        store: store,
+        clientFactory: (cfg) {
+          fake = _FakeTuyaClient(cfg)
+            ..nextStatus = const BulbDpsSnapshot(
+              isOn: true,
+              mode: 'white',
+              brightnessPercent: 80,
+              cctPercent: 14,
+            );
+          return fake;
+        },
+      );
+
+      await controller.initialize();
+      fake
+        ..failNextCommand = true
+        ..discoveredIp = '192.168.7.8';
+
+      await controller.setPower(false);
+
+      expect(controller.state.connectionStatus, ConnectionStatus.connected);
+      expect(controller.state.activeIp, '192.168.7.8');
+      expect(store.storedConfig?.ip, '192.168.7.8');
+      expect(fake.log.last, 'power:false@192.168.7.8');
+      controller.dispose();
+    });
+
+    test('isPrivateLanIpv4 accepts RFC1918 LAN addresses and rejects public IPs',
+        () {
+      expect(LiveTuyaBulbClient.isPrivateLanIpv4('192.168.7.8'), isTrue);
+      expect(LiveTuyaBulbClient.isPrivateLanIpv4('10.0.0.42'), isTrue);
+      expect(LiveTuyaBulbClient.isPrivateLanIpv4('172.16.5.9'), isTrue);
+      expect(LiveTuyaBulbClient.isPrivateLanIpv4('172.32.0.1'), isFalse);
+      expect(LiveTuyaBulbClient.isPrivateLanIpv4('8.8.8.8'), isFalse);
+    });
+
+    test(
+        'isPrivateLanAdapterName accepts Wi-Fi/Ethernet and skips VPN/virtual adapters',
+        () {
+      expect(LiveTuyaBulbClient.isPrivateLanAdapterName('Wi-Fi'), isTrue);
+      expect(LiveTuyaBulbClient.isPrivateLanAdapterName('Ethernet'), isTrue);
+      expect(LiveTuyaBulbClient.isPrivateLanAdapterName('en0'), isTrue);
+      expect(
+        LiveTuyaBulbClient.isPrivateLanAdapterName('vEthernet (WSL)'),
+        isFalse,
+      );
+      expect(
+        LiveTuyaBulbClient.isPrivateLanAdapterName('CloudflareWARP'),
+        isFalse,
+      );
+      expect(LiveTuyaBulbClient.isPrivateLanAdapterName('utun4'), isFalse);
+      expect(LiveTuyaBulbClient.isPrivateLanAdapterName('pdp_ip0'), isFalse);
     });
   });
 }

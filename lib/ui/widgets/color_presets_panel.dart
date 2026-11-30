@@ -31,6 +31,16 @@ class _ColorPresetsPanelState extends State<ColorPresetsPanel> {
   void initState() {
     super.initState();
     _hexController = TextEditingController(text: widget.state.hexCode);
+    _hexFocus.addListener(_onHexFocusChange);
+  }
+
+  void _onHexFocusChange() {
+    if (!_hexFocus.hasFocus && mounted) {
+      setState(() {
+        _hexController.text = widget.state.hexCode;
+        _hexError = false;
+      });
+    }
   }
 
   @override
@@ -44,6 +54,7 @@ class _ColorPresetsPanelState extends State<ColorPresetsPanel> {
 
   @override
   void dispose() {
+    _hexFocus.removeListener(_onHexFocusChange);
     _hexController.dispose();
     _hexFocus.dispose();
     super.dispose();
@@ -191,108 +202,116 @@ class _ColorPresetsPanelState extends State<ColorPresetsPanel> {
           ),
           child: Column(
             children: [
-              InkWell(
-                borderRadius: BorderRadius.circular(16),
-                onTap: () =>
-                    setState(() => _fineTuningExpanded = !_fineTuningExpanded),
-                child: Padding(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-                  child: Row(
-                    children: [
-                      const Icon(
-                        Icons.tune_rounded,
-                        size: 16,
-                        color: Color(0xFF8A92A6),
-                      ),
-                      const SizedBox(width: 8),
-                      const Expanded(
-                        child: Text(
-                          'Hue / Saturation / RGB Fine Sliders',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w500,
-                            color: Color(0xFFC8CEDB),
+              MouseRegion(
+                cursor: SystemMouseCursors.click,
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(16),
+                  onTap: () =>
+                      setState(() => _fineTuningExpanded = !_fineTuningExpanded),
+                  child: Padding(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                    child: Row(
+                      children: [
+                        const Icon(
+                          Icons.tune_rounded,
+                          size: 16,
+                          color: Color(0xFF8A92A6),
+                        ),
+                        const SizedBox(width: 8),
+                        const Expanded(
+                          child: Text(
+                            'Hue / Saturation / RGB Fine Sliders',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w500,
+                              color: Color(0xFFC8CEDB),
+                            ),
                           ),
                         ),
-                      ),
-                      Icon(
-                        _fineTuningExpanded
-                            ? Icons.expand_less_rounded
-                            : Icons.expand_more_rounded,
-                        size: 19,
-                        color: const Color(0xFF8A92A6),
-                      ),
-                    ],
+                        Icon(
+                          _fineTuningExpanded
+                              ? Icons.expand_less_rounded
+                              : Icons.expand_more_rounded,
+                          size: 19,
+                          color: const Color(0xFF8A92A6),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
-              if (_fineTuningExpanded)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
-                  child: Column(
-                    children: [
-                      _FineChannelRow(
-                        label: 'H',
-                        valueLabel: '${hsv.hue.round()}°',
-                        value: hsv.hue,
-                        max: 360,
-                        activeColor: widget.state.baseColor,
-                        onChanged: (v, isEnd) => widget.onManualColor(
-                          hsv.withHue(v).withValue(1.0).toColor(),
-                          isFinal: isEnd,
+              AnimatedSize(
+                duration: const Duration(milliseconds: 200),
+                curve: Curves.easeOutCubic,
+                child: _fineTuningExpanded
+                    ? Padding(
+                        padding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
+                        child: Column(
+                          children: [
+                            _FineChannelRow(
+                              label: 'H',
+                              valueLabel: '${hsv.hue.round()}°',
+                              value: hsv.hue,
+                              max: 360,
+                              activeColor: widget.state.baseColor,
+                              onChanged: (v, isEnd) => widget.onManualColor(
+                                hsv.withHue(v).withValue(1.0).toColor(),
+                                isFinal: isEnd,
+                              ),
+                            ),
+                            _FineChannelRow(
+                              label: 'S',
+                              valueLabel: '${(hsv.saturation * 100).round()}%',
+                              value: hsv.saturation * 100,
+                              max: 100,
+                              activeColor: widget.state.baseColor,
+                              onChanged: (v, isEnd) => widget.onManualColor(
+                                hsv.withSaturation(v / 100).withValue(1.0).toColor(),
+                                isFinal: isEnd,
+                              ),
+                            ),
+                            const Divider(color: Color(0xFF222633), height: 14),
+                            _FineChannelRow(
+                              label: 'R',
+                              valueLabel: '$r',
+                              value: r.toDouble(),
+                              max: 255,
+                              activeColor: const Color(0xFFFF6B6B),
+                              onChanged: (v, isEnd) => widget.onManualColor(
+                                Color.fromARGB(255, v.round(), g, b),
+                                isFinal: isEnd,
+                              ),
+                            ),
+                            _FineChannelRow(
+                              label: 'G',
+                              valueLabel: '$g',
+                              value: g.toDouble(),
+                              max: 255,
+                              activeColor: const Color(0xFF51CF66),
+                              onChanged: (v, isEnd) => widget.onManualColor(
+                                Color.fromARGB(255, r, v.round(), b),
+                                isFinal: isEnd,
+                              ),
+                            ),
+                            _FineChannelRow(
+                              label: 'B',
+                              valueLabel: '$b',
+                              value: b.toDouble(),
+                              max: 255,
+                              activeColor: const Color(0xFF4DABF7),
+                              onChanged: (v, isEnd) => widget.onManualColor(
+                                Color.fromARGB(255, r, g, v.round()),
+                                isFinal: isEnd,
+                              ),
+                            ),
+                          ],
                         ),
-                      ),
-                      _FineChannelRow(
-                        label: 'S',
-                        valueLabel: '${(hsv.saturation * 100).round()}%',
-                        value: hsv.saturation * 100,
-                        max: 100,
-                        activeColor: widget.state.baseColor,
-                        onChanged: (v, isEnd) => widget.onManualColor(
-                          hsv.withSaturation(v / 100).withValue(1.0).toColor(),
-                          isFinal: isEnd,
-                        ),
-                      ),
-                      const Divider(color: Color(0xFF222633), height: 14),
-                      _FineChannelRow(
-                        label: 'R',
-                        valueLabel: '$r',
-                        value: r.toDouble(),
-                        max: 255,
-                        activeColor: const Color(0xFFFF6B6B),
-                        onChanged: (v, isEnd) => widget.onManualColor(
-                          Color.fromARGB(255, v.round(), g, b),
-                          isFinal: isEnd,
-                        ),
-                      ),
-                      _FineChannelRow(
-                        label: 'G',
-                        valueLabel: '$g',
-                        value: g.toDouble(),
-                        max: 255,
-                        activeColor: const Color(0xFF51CF66),
-                        onChanged: (v, isEnd) => widget.onManualColor(
-                          Color.fromARGB(255, r, v.round(), b),
-                          isFinal: isEnd,
-                        ),
-                      ),
-                      _FineChannelRow(
-                        label: 'B',
-                        valueLabel: '$b',
-                        value: b.toDouble(),
-                        max: 255,
-                        activeColor: const Color(0xFF4DABF7),
-                        onChanged: (v, isEnd) => widget.onManualColor(
-                          Color.fromARGB(255, r, g, v.round()),
-                          isFinal: isEnd,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
+                      )
+                    : const SizedBox.shrink(),
+              ),
             ],
           ),
         ),
@@ -314,11 +333,13 @@ class _RgbPresetChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(14),
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(14),
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 180),
           padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
@@ -368,6 +389,7 @@ class _RgbPresetChip extends StatelessWidget {
             ],
           ),
         ),
+      ),
       ),
     );
   }

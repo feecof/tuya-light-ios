@@ -89,13 +89,13 @@ BEGIN
     BEGIN
         BLOCK "040904e4"
         BEGIN
-            VALUE "CompanyName", "com.local.tuya" "\0"
-            VALUE "FileDescription", "tuya_light" "\0"
+            VALUE "CompanyName", "Room Light" "\0"
+            VALUE "FileDescription", "Room · Tuya Light — Local LAN Smart Light Controller" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
             VALUE "InternalName", "tuya_light" "\0"
-            VALUE "LegalCopyright", "Copyright (C) 2026 com.local.tuya. All rights reserved." "\0"
+            VALUE "LegalCopyright", "Copyright (C) 2026 Room Light. All rights reserved." "\0"
             VALUE "OriginalFilename", "tuya_light.exe" "\0"
-            VALUE "ProductName", "tuya_light" "\0"
+            VALUE "ProductName", "Room · Tuya Light" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END

@@ -39,7 +39,7 @@ class WhitePresetsPanel extends StatelessWidget {
             crossAxisCount: 2,
             mainAxisSpacing: 10,
             crossAxisSpacing: 10,
-            childAspectRatio: 2.25,
+            mainAxisExtent: 66,
           ),
           itemBuilder: (context, index) {
             final preset = LightPresets.whites[index];
@@ -64,7 +64,9 @@ class WhitePresetsPanel extends StatelessWidget {
               ? '2000K · RGB'
               : '${LightColorMath.cctPercentToKelvin(state.cctPercent)}K (${state.cctPercent}%)',
           icon: Icons.thermostat_rounded,
-          value: state.cctPercent.clamp(0, maxWarmth).toDouble(),
+          value: (state.isCandleAssist ? 0 : state.cctPercent)
+              .clamp(0, maxWarmth)
+              .toDouble(),
           min: 0,
           max: maxWarmth.toDouble(),
           activeColor: state.isCandleAssist
@@ -87,41 +89,48 @@ class WhitePresetsPanel extends StatelessWidget {
           onChangeEnd: (v) => onWarmthChanged(v.round(), isFinal: true),
         ),
         const SizedBox(height: 8),
-        InkWell(
-          onTap: () => onUnlockCoolChanged(!state.unlockCoolDaylight),
-          borderRadius: BorderRadius.circular(10),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-            child: Row(
-              children: [
-                Icon(
-                  state.unlockCoolDaylight
-                      ? Icons.lock_open_rounded
-                      : Icons.nightlight_round,
-                  size: 14,
-                  color: const Color(0xFF7D8596),
-                ),
-                const SizedBox(width: 7),
-                Expanded(
-                  child: Text(
+        MouseRegion(
+          cursor: SystemMouseCursors.click,
+          child: InkWell(
+            onTap: () => onUnlockCoolChanged(!state.unlockCoolDaylight),
+            borderRadius: BorderRadius.circular(10),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+              child: Row(
+                children: [
+                  Icon(
                     state.unlockCoolDaylight
-                        ? 'Cool Daylight unlocked (up to 6500K)'
-                        : 'Unlock Cool Daylight (66%–100%)',
-                    style: const TextStyle(
-                      fontSize: 11.5,
-                      color: Color(0xFF7D8596),
+                        ? Icons.lock_open_rounded
+                        : Icons.nightlight_round,
+                    size: 14,
+                    color: const Color(0xFF7D8596),
+                  ),
+                  const SizedBox(width: 7),
+                  Expanded(
+                    child: Text(
+                      state.unlockCoolDaylight
+                          ? 'Cool Daylight unlocked (up to 6500K)'
+                          : 'Unlock Cool Daylight (66%–100%)',
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        color: Color(0xFF7D8596),
+                      ),
                     ),
                   ),
-                ),
-                SizedBox(
-                  height: 22,
-                  child: Switch.adaptive(
-                    value: state.unlockCoolDaylight,
-                    onChanged: onUnlockCoolChanged,
-                    activeTrackColor: const Color(0xFF3E4A63),
+                  SizedBox(
+                    height: 26,
+                    child: Transform.scale(
+                      scale: 0.78,
+                      alignment: Alignment.centerRight,
+                      child: Switch.adaptive(
+                        value: state.unlockCoolDaylight,
+                        onChanged: onUnlockCoolChanged,
+                        activeTrackColor: const Color(0xFF3E4A63),
+                      ),
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
@@ -143,11 +152,13 @@ class _WhitePresetCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(16),
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(16),
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 180),
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
@@ -214,6 +225,7 @@ class _WhitePresetCard extends StatelessWidget {
             ],
           ),
         ),
+      ),
       ),
     );
   }

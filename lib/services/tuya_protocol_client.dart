@@ -79,6 +79,7 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
     sessKeyNegFinish,
     lanExtStream,
   };
+  static bool _udpScanActive = false;
 
   late LightDeviceConfig _config;
   late BulbDevice _bulbHelper;
@@ -90,6 +91,7 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
 
   Completer<void>? _mutex;
   Timer? _idleCloseTimer;
+  Future<String?>? _inFlightDiscovery;
 
   int _seqno = 1;
   late String _sessionKey;
@@ -102,7 +104,7 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
 
   LiveTuyaBulbClient({
     required LightDeviceConfig config,
-    this.connectionTimeout = const Duration(seconds: 3),
+    this.connectionTimeout = const Duration(seconds: 2),
     this.idleSocketTtl = const Duration(milliseconds: 2500),
   }) {
     _config = config;
@@ -202,6 +204,7 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
       final generated = _bulbHelper.generatePayload(command: dpQuery);
       final response = await _sendAndDecodeWithRetry(
         _OutboundPacket(cmd: generated.cmd, payload: generated.payload),
+        expectJsonPayload: true,
       );
       if (response == null || response.containsKey('Error')) {
         return null;
@@ -365,24 +368,270 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
   }
 
   @override
-  Future<String?> discoverDeviceIp({int scanSeconds = 6}) async {
+  Future<String?> discoverDeviceIp({int scanSeconds = 6}) {
+    final active = _inFlightDiscovery;
+    if (active != null) return active;
+    final future = _discoverDeviceIpImpl(scanSeconds: scanSeconds);
+    _inFlightDiscovery = future;
+    future.whenComplete(() {
+      if (identical(_inFlightDiscovery, future)) {
+        _inFlightDiscovery = null;
+      }
+    });
+    return future;
+  }
+
+  /// Automatic Zero-Touch IP Relocation:
+  /// Runs Tuya UDP broadcast discovery AND a fast parallel TCP-6668 `/24`
+  /// LAN sweep concurrently (handles Windows Wi-Fi / iOS APs where UDP
+  /// broadcasts are dropped), returning as soon as either finds and verifies
+  /// the target device matching `local_key`.
+  Future<String?> _discoverDeviceIpImpl({int scanSeconds = 6}) async {
+    final udpTime = scanSeconds.clamp(1, 2);
+    final winner = Completer<String?>();
+    var remainingBranches = 2;
+
+    void finishBranch(String? ip) {
+      if (ip != null && ip.isNotEmpty && !winner.isCompleted) {
+        winner.complete(ip);
+        return;
+      }
+      remainingBranches--;
+      if (remainingBranches <= 0 && !winner.isCompleted) {
+        winner.complete(null);
+      }
+    }
+
+    unawaited(
+      _udpScanMatchingIps(udpTime).then((ips) async {
+        for (final ip in ips) {
+          if (winner.isCompleted) return;
+          final verified = await _verifyCandidateIp(ip);
+          if (verified != null) {
+            finishBranch(verified);
+            return;
+          }
+        }
+        finishBranch(null);
+      }).catchError((_) => finishBranch(null)),
+    );
+
+    unawaited(
+      _tcpDiscoverMatchingIp(
+        preferredIp: _config.ip,
+        isCancelled: () => winner.isCompleted,
+      ).then(finishBranch).catchError((_) => finishBranch(null)),
+    );
+
+    return winner.future;
+  }
+
+  Future<List<String>> _udpScanMatchingIps(int scanTime) async {
+    if (_udpScanActive) return const [];
+    _udpScanActive = true;
     try {
-      final found = await deviceScan(scanTime: scanSeconds, verbose: false);
+      final found = await deviceScan(scanTime: scanTime, verbose: false);
+      final matches = <String>[];
       for (final d in found) {
-        if (d.gwId == _config.deviceId && d.ip.isNotEmpty) {
-          return d.ip;
+        final gwId = d.gwId ?? d.rawData['id']?.toString();
+        if (gwId == _config.deviceId && d.ip.isNotEmpty) {
+          matches.add(d.ip);
         }
       }
+      return matches;
     } catch (_) {
-      // UDP bind on 6666/6667/7000 can throw if another daemon holds one port.
+      // UDP bind on 6666/6667/7000 can throw or be blocked on Windows/iOS.
+      return const [];
+    } finally {
+      _udpScanActive = false;
+    }
+  }
+
+  Future<String?> _verifyCandidateIp(String candidateIp) async {
+    final probe = LiveTuyaBulbClient(
+      config: _config.copyWith(ip: candidateIp),
+      connectionTimeout: const Duration(milliseconds: 1200),
+      idleSocketTtl: const Duration(milliseconds: 500),
+    );
+    try {
+      final snap = await probe.queryStatus();
+      if (snap != null) return candidateIp;
+    } catch (_) {
+      // Wrong device / unauthenticated local_key / offline.
+    } finally {
+      await probe.dispose();
     }
     return null;
   }
 
+  Future<String?> _tcpDiscoverMatchingIp({
+    required String preferredIp,
+    required bool Function() isCancelled,
+  }) async {
+    try {
+      final interfaces = await NetworkInterface.list(
+        type: InternetAddressType.IPv4,
+        includeLoopback: false,
+      );
+      final prefixes = <String>[];
+      final selfHostsByPrefix = <String, Set<int>>{};
+
+      for (final iface in interfaces) {
+        if (!isPrivateLanAdapterName(iface.name)) {
+          continue;
+        }
+        for (final addr in iface.addresses) {
+          final ip = addr.address;
+          if (!isPrivateLanIpv4(ip)) continue;
+          final parts = ip.split('.');
+          if (parts.length != 4) continue;
+          final prefix = '${parts[0]}.${parts[1]}.${parts[2]}';
+          if (!prefixes.contains(prefix)) {
+            prefixes.add(prefix);
+          }
+          final host = int.tryParse(parts[3]);
+          if (host != null) {
+            selfHostsByPrefix.putIfAbsent(prefix, () => <int>{}).add(host);
+          }
+        }
+      }
+
+      // Order prefixes: preferredIp's subnet first, then 192.168.*, then others.
+      prefixes.sort((a, b) {
+        final aIs192 = a.startsWith('192.168.');
+        final bIs192 = b.startsWith('192.168.');
+        if (aIs192 != bIs192) return aIs192 ? -1 : 1;
+        return 0;
+      });
+      final prefParts = preferredIp.split('.');
+      if (prefParts.length == 4 && isPrivateLanIpv4(preferredIp)) {
+        final prefPrefix = '${prefParts[0]}.${prefParts[1]}.${prefParts[2]}';
+        if (prefixes.remove(prefPrefix)) {
+          prefixes.insert(0, prefPrefix);
+        }
+      }
+
+      // Scan and verify one /24 subnet at a time so primary LAN hits return fast
+      // without waiting on secondary adapters.
+      for (final prefix in prefixes) {
+        if (isCancelled()) return null;
+        final selfHosts = selfHostsByPrefix[prefix] ?? const <int>{};
+        final candidates = <String>[
+          for (var host = 1; host <= 254; host++)
+            if (!selfHosts.contains(host)) '$prefix.$host',
+        ];
+
+        final hits = <String>[];
+        const batchSize = 48;
+        for (var i = 0; i < candidates.length; i += batchSize) {
+          if (isCancelled()) return null;
+          final slice = candidates.sublist(
+            i,
+            i + batchSize > candidates.length ? candidates.length : i + batchSize,
+          );
+          final batchResults = await Future.wait(slice.map(_probePort6668));
+          for (final ip in batchResults) {
+            if (ip != null) hits.add(ip);
+          }
+        }
+
+        if (hits.isEmpty) continue;
+        final ordered = <String>[
+          ...hits.where((ip) => ip != preferredIp),
+          if (hits.contains(preferredIp)) preferredIp,
+        ];
+
+        const verifyBatch = 4;
+        for (var i = 0; i < ordered.length; i += verifyBatch) {
+          if (isCancelled()) return null;
+          final slice = ordered.sublist(
+            i,
+            i + verifyBatch > ordered.length ? ordered.length : i + verifyBatch,
+          );
+          final verified = await Future.wait(slice.map(_verifyCandidateIp));
+          for (final ip in verified) {
+            if (ip != null) return ip;
+          }
+        }
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<String?> _probePort6668(String ip) async {
+    try {
+      final socket = await Socket.connect(
+        ip,
+        tcpPort,
+        timeout: const Duration(milliseconds: 350),
+      );
+      socket.destroy();
+      return ip;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Returns false for cellular, VPN, loopback, and virtual hypervisor adapters
+  /// that do not carry direct smart-bulb LAN traffic.
+  static bool isPrivateLanAdapterName(String ifaceName) {
+    final lower = ifaceName.toLowerCase();
+    const blockedTokens = <String>[
+      'pdp_ip',
+      'utun',
+      'awdl',
+      'llw',
+      'bridge',
+      'tailscale',
+      'wireguard',
+      'loopback',
+      'vethernet',
+      'wsl',
+      'hyper-v',
+      'vmware',
+      'virtualbox',
+      'vbox',
+      'docker',
+      'zerotier',
+      'cloudflare',
+      'warp',
+      'nord',
+      'mullvad',
+      'proton',
+      'openvpn',
+      'bluetooth',
+      'teredo',
+      'isatap',
+    ];
+    for (final token in blockedTokens) {
+      if (lower.contains(token)) return false;
+    }
+    if (lower.startsWith('tun') || lower.startsWith('tap')) {
+      return false;
+    }
+    return true;
+  }
+
+  /// Returns whether [ip] is an RFC 1918 private IPv4 LAN address.
+  static bool isPrivateLanIpv4(String ip) {
+    final p = ip.split('.');
+    if (p.length != 4) return false;
+    final a = int.tryParse(p[0]) ?? -1;
+    final b = int.tryParse(p[1]) ?? -1;
+    if (a == 192 && b == 168) return true;
+    if (a == 10) return true;
+    if (a == 172 && b >= 16 && b <= 31) return true;
+    return false;
+  }
+
   Future<Map<String, dynamic>?> _sendAndDecodeWithRetry(
     _OutboundPacket payload, {
+    bool expectJsonPayload = false,
     int attempt = 0,
   }) async {
+    final hadSocket = _socket != null;
     try {
       await _ensureConnected();
       final packet = await _encodePacket(payload);
@@ -390,28 +639,35 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
       _socket!.add(packet);
       await _socket!.flush();
 
-      final maxReads = _config.version >= 3.5 ? 4 : 2;
-      _TuyaFrame? frame;
-      for (var i = 0; i <= maxReads; i++) {
-        frame = await _readFrame();
-        if (frame.payload.isNotEmpty) {
-          break;
-        }
-        if (i < maxReads) {
-          await Future.delayed(
-            Duration(milliseconds: _config.version >= 3.5 ? 40 : 25),
+      var frame = await _readFrame();
+      if (expectJsonPayload && frame.payload.isEmpty) {
+        try {
+          frame = await _readFrame(
+            readTimeout: const Duration(milliseconds: 220),
           );
+        } catch (_) {
+          // Keep the initial empty frame if no follow-up status arrives.
         }
       }
 
-      if (frame == null || frame.payload.isEmpty) {
+      if (frame.payload.isEmpty) {
         return {'success': true};
       }
-      return await _decodePayload(frame.payload);
+      final decoded = await _decodePayload(frame.payload);
+      if (!expectJsonPayload && decoded.isEmpty) {
+        return {'success': true};
+      }
+      return decoded;
     } catch (_) {
       await _closeSocketSafe();
-      if (attempt < 1) {
-        return _sendAndDecodeWithRetry(payload, attempt: attempt + 1);
+      // Only retry once when an existing persistent socket dropped mid-flight;
+      // fresh connection timeouts fail fast so Zero-Touch IP Relocation begins immediately.
+      if (attempt < 1 && hadSocket) {
+        return _sendAndDecodeWithRetry(
+          payload,
+          expectJsonPayload: expectJsonPayload,
+          attempt: attempt + 1,
+        );
       }
       return null;
     }
@@ -651,9 +907,9 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
     return out.toBytes();
   }
 
-  Future<_TuyaFrame> _readFrame() async {
-    const minLen = 28;
-    var data = await _recvExact(minLen);
+  Future<_TuyaFrame> _readFrame({Duration? readTimeout}) async {
+    const minLen = 20;
+    var data = await _recvExact(minLen, timeout: readTimeout);
 
     var off55 = _findPattern(data, _prefix55aaBytes);
     var off66 = _findPattern(data, _prefix6699Bytes);
@@ -662,13 +918,13 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
       if (off55 < 0 && off66 < 0) {
         data = Uint8List.fromList([
           ...data.sublist(data.length - 3),
-          ...await _recvExact(minLen - 3),
+          ...await _recvExact(minLen - 3, timeout: readTimeout),
         ]);
       } else {
         final off = off66 >= 0 ? off66 : off55;
         data = Uint8List.fromList([
           ...data.sublist(off),
-          ...await _recvExact(minLen - (data.length - off)),
+          ...await _recvExact(minLen - (data.length - off), timeout: readTimeout),
         ]);
       }
       off55 = _findPattern(data, _prefix55aaBytes);
@@ -697,7 +953,10 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
 
     final remaining = totalLen - data.length;
     if (remaining > 0) {
-      data = Uint8List.fromList([...data, ...await _recvExact(remaining)]);
+      data = Uint8List.fromList([
+        ...data,
+        ...await _recvExact(remaining, timeout: readTimeout),
+      ]);
     }
 
     if (is6699) {
@@ -741,6 +1000,9 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
 
   Future<Map<String, dynamic>> _decodePayload(Uint8List payload) async {
     var data = payload;
+    if (data.isEmpty || data.every((b) => b == 0)) {
+      return {};
+    }
     final verStr = _config.version.toStringAsFixed(1);
     final verBytes = utf8.encode(verStr);
 
@@ -792,15 +1054,16 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
     }
   }
 
-  Future<Uint8List> _recvExact(int length) async {
+  Future<Uint8List> _recvExact(int length, {Duration? timeout}) async {
     final result = <int>[];
-    var tries = 2;
+    var tries = timeout != null ? 1 : 2;
+    final effectiveTimeout = timeout ?? connectionTimeout;
     while (result.length < length) {
       if (_rxBuffer.isEmpty) {
         final waiter = Completer<void>();
         _rxWaiters.add(waiter);
         try {
-          await waiter.future.timeout(connectionTimeout);
+          await waiter.future.timeout(effectiveTimeout);
         } on TimeoutException {
           _rxWaiters.remove(waiter);
           tries--;

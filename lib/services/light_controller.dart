@@ -20,7 +20,10 @@ class LightController extends ChangeNotifier {
   Timer? _debounceTimer;
   Future<void> Function()? _pendingAction;
   bool _disposed = false;
-  bool _isReconnecting = false;
+  int _configGeneration = 0;
+  int _refreshToken = 0;
+  DateTime? _lastAutoScanFailedAt;
+  Future<String?>? _inFlightDiscovery;
 
   LightController({
     SecureConfigStore? store,
@@ -35,7 +38,7 @@ class LightController extends ChangeNotifier {
   bool get hasConfig => _config != null && _config!.localKey.isNotEmpty;
 
   /// Loads saved encrypted config & preferences and connects immediately if configured.
-  Future<void> initialize() async {
+  Future<void> initialize({bool waitForInitialConnect = true}) async {
     final saved = await _store.loadConfig();
     final coolUnlocked = await _store.loadCoolDaylightUnlocked();
 
@@ -46,7 +49,20 @@ class LightController extends ChangeNotifier {
       return;
     }
 
-    await applyDeviceConfig(saved, persistToStore: false);
+    if (waitForInitialConnect) {
+      await applyDeviceConfig(saved, persistToStore: false);
+      return;
+    }
+
+    _config = saved;
+    _client = _clientFactory(saved);
+    _state = _state.copyWith(
+      activeIp: saved.ip,
+      connectionStatus: ConnectionStatus.connecting,
+      clearStatusMessage: true,
+    );
+    _notify();
+    unawaited(refreshStatus(allowDiscoveryFallback: true));
   }
 
   /// Saves a newly imported or edited device config and initiates connection.
@@ -54,6 +70,8 @@ class LightController extends ChangeNotifier {
     LightDeviceConfig newConfig, {
     bool persistToStore = true,
   }) async {
+    _configGeneration++;
+    _lastAutoScanFailedAt = null;
     if (persistToStore) {
       await _store.saveConfig(newConfig);
     }
@@ -71,10 +89,13 @@ class LightController extends ChangeNotifier {
     );
     _notify();
 
-    await refreshStatus(allowDiscoveryFallback: true);
+    await refreshStatus(allowDiscoveryFallback: true, force: true);
   }
 
   Future<void> clearDeviceConfig() async {
+    _configGeneration++;
+    _refreshToken++;
+    _lastAutoScanFailedAt = null;
     _debounceTimer?.cancel();
     _pendingAction = null;
     await _client?.dispose();
@@ -85,52 +106,99 @@ class LightController extends ChangeNotifier {
     _notify();
   }
 
-  /// Polls live DPS from the bulb; runs UDP discovery fallback if saved IP times out.
-  Future<void> refreshStatus({bool allowDiscoveryFallback = true}) async {
-    final client = _client;
-    if (client == null || _isReconnecting) return;
-
-    _isReconnecting = true;
-    _state = _state.copyWith(
-      connectionStatus: ConnectionStatus.connecting,
-      clearStatusMessage: true,
-    );
-    _notify();
-
+  /// Probes LAN for a candidate device config (e.g., from Setup screen)
+  /// without altering the active controller state.
+  Future<String?> scanLanForIp(LightDeviceConfig candidateConfig) async {
+    final probe = _clientFactory(candidateConfig);
     try {
-      var snapshot = await client.queryStatus();
+      return await probe.discoverDeviceIp(scanSeconds: 5);
+    } finally {
+      await probe.dispose();
+    }
+  }
 
-      if (snapshot == null && allowDiscoveryFallback) {
-        _state = _state.copyWith(
-          connectionStatus: ConnectionStatus.scanning,
-          statusMessage: 'Searching LAN for Room…',
-        );
-        _notify();
+  /// Polls live DPS from the bulb; runs zero-touch LAN IP relocation if saved IP times out.
+  Future<void> refreshStatus({
+    bool allowDiscoveryFallback = true,
+    bool quiet = false,
+    bool force = false,
+  }) async {
+    final client = _client;
+    if (client == null || _disposed) return;
+    if (!force &&
+        (_state.connectionStatus == ConnectionStatus.scanning ||
+            _state.connectionStatus == ConnectionStatus.connecting) &&
+        _refreshToken > 0 &&
+        quiet) {
+      return;
+    }
 
-        final discoveredIp = await client.discoverDeviceIp(scanSeconds: 5);
-        if (discoveredIp != null && discoveredIp.isNotEmpty) {
+    final gen = _configGeneration;
+    final token = ++_refreshToken;
+    _lastAutoScanFailedAt = null;
+
+    if (!quiet || _state.connectionStatus != ConnectionStatus.connected) {
+      _state = _state.copyWith(
+        connectionStatus: ConnectionStatus.connecting,
+        clearStatusMessage: true,
+      );
+      _notify();
+    }
+
+    var snapshot = await client.queryStatus();
+    if (_disposed || gen != _configGeneration || token != _refreshToken) return;
+
+    if (snapshot == null && allowDiscoveryFallback) {
+      final name = _config?.name ?? 'device';
+      _state = _state.copyWith(
+        connectionStatus: ConnectionStatus.scanning,
+        statusMessage: 'Searching LAN for $name…',
+      );
+      _notify();
+
+      final discoveredIp = await _coalescedDiscover(client, scanSeconds: 5);
+      if (_disposed || gen != _configGeneration || token != _refreshToken) {
+        return;
+      }
+      if (discoveredIp != null && discoveredIp.isNotEmpty) {
+        if (discoveredIp != client.config.ip) {
           final updated = client.config.copyWith(ip: discoveredIp);
           _config = updated;
           client.updateConfig(updated);
           await _store.saveConfig(updated);
           _state = _state.copyWith(activeIp: discoveredIp);
           _notify();
-          snapshot = await client.queryStatus();
         }
+        snapshot = await client.queryStatus();
       }
-
-      if (snapshot != null) {
-        _reconcileSnapshot(snapshot);
-      } else {
-        _state = _state.copyWith(
-          connectionStatus: ConnectionStatus.offline,
-          statusMessage: 'No response on LAN (${client.config.ip})',
-        );
-        _notify();
-      }
-    } finally {
-      _isReconnecting = false;
     }
+
+    if (_disposed || gen != _configGeneration || token != _refreshToken) return;
+    if (snapshot != null) {
+      _reconcileSnapshot(snapshot);
+    } else {
+      _state = _state.copyWith(
+        connectionStatus: ConnectionStatus.offline,
+        statusMessage: 'No response on LAN (${client.config.ip})',
+      );
+      _notify();
+    }
+  }
+
+  Future<String?> _coalescedDiscover(
+    TuyaBulbClient client, {
+    required int scanSeconds,
+  }) {
+    final active = _inFlightDiscovery;
+    if (active != null) return active;
+    final future = client.discoverDeviceIp(scanSeconds: scanSeconds);
+    _inFlightDiscovery = future;
+    future.whenComplete(() {
+      if (identical(_inFlightDiscovery, future)) {
+        _inFlightDiscovery = null;
+      }
+    });
+    return future;
   }
 
   void _reconcileSnapshot(BulbDpsSnapshot snap) {
@@ -277,12 +345,6 @@ class LightController extends ChangeNotifier {
       isFinal: isFinal,
       action: () => _sendCurrentLightState(),
     );
-  }
-
-  /// Step brightness via keyboard shortcuts (Up/Down).
-  void stepBrightness(int delta) {
-    final next = (_state.brightness + delta).clamp(1, 100);
-    updateBrightness(next, isFinal: false);
   }
 
   /// Updates white CCT warmth with 110ms debounce during drags + guaranteed final flush.
@@ -441,10 +503,13 @@ class LightController extends ChangeNotifier {
     Future<bool> Function(TuyaBulbClient client) command,
   ) async {
     final client = _client;
-    if (client == null) return;
+    if (client == null || _disposed) return;
+    final gen = _configGeneration;
 
     var ok = await command(client);
+    if (_disposed || gen != _configGeneration) return;
     if (ok) {
+      _lastAutoScanFailedAt = null;
       if (_state.connectionStatus != ConnectionStatus.connected) {
         _state = _state.copyWith(
           connectionStatus: ConnectionStatus.connected,
@@ -455,32 +520,49 @@ class LightController extends ChangeNotifier {
       return;
     }
 
-    // Attempt UDP auto-discovery fallback once if command timed out on saved IP.
+    // Avoid spamming repeated full-subnet scans if a recovery scan just failed
+    // moments ago (e.g. bulb switched off at wall). Manual refresh bypasses this.
+    final lastFail = _lastAutoScanFailedAt;
+    if (lastFail != null &&
+        DateTime.now().difference(lastFail) < const Duration(seconds: 5)) {
+      _state = _state.copyWith(
+        connectionStatus: ConnectionStatus.offline,
+        statusMessage: 'Offline · Tap to retry',
+      );
+      _notify();
+      return;
+    }
+
+    // Attempt zero-touch IP relocation once if command timed out on saved IP.
     _state = _state.copyWith(
       connectionStatus: ConnectionStatus.scanning,
-      statusMessage: 'Reconnecting on LAN…',
+      statusMessage: 'Relocating on LAN…',
     );
     _notify();
 
-    final discoveredIp = await client.discoverDeviceIp(scanSeconds: 4);
-    if (discoveredIp != null &&
-        discoveredIp.isNotEmpty &&
-        discoveredIp != client.config.ip) {
-      final updated = client.config.copyWith(ip: discoveredIp);
-      _config = updated;
-      client.updateConfig(updated);
-      await _store.saveConfig(updated);
-      _state = _state.copyWith(activeIp: discoveredIp);
-      _notify();
+    final discoveredIp = await _coalescedDiscover(client, scanSeconds: 4);
+    if (_disposed || gen != _configGeneration) return;
+    if (discoveredIp != null && discoveredIp.isNotEmpty) {
+      if (discoveredIp != client.config.ip) {
+        final updated = client.config.copyWith(ip: discoveredIp);
+        _config = updated;
+        client.updateConfig(updated);
+        await _store.saveConfig(updated);
+        _state = _state.copyWith(activeIp: discoveredIp);
+        _notify();
+      }
       ok = await command(client);
     }
 
+    if (_disposed || gen != _configGeneration) return;
     if (ok) {
+      _lastAutoScanFailedAt = null;
       _state = _state.copyWith(
         connectionStatus: ConnectionStatus.connected,
         clearStatusMessage: true,
       );
     } else {
+      _lastAutoScanFailedAt = DateTime.now();
       _state = _state.copyWith(
         connectionStatus: ConnectionStatus.offline,
         statusMessage: 'Offline · Tap to retry',

@@ -1,4 +1,7 @@
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, debugDefaultTargetPlatformOverride;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:tuya_light/app.dart';
 import 'package:tuya_light/models/light_device_config.dart';
 import 'package:tuya_light/services/light_controller.dart';
@@ -115,6 +118,36 @@ void main() {
     expect(find.text('Ember'), findsOneWidget);
     expect(find.text('Deep Ocean'), findsOneWidget);
 
+    controller.dispose();
+  });
+
+  testWidgets('Renders cleanly on narrow iPhone viewport without overflow or shortcut hints',
+      (tester) async {
+    final prev = debugDefaultTargetPlatformOverride;
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = prev);
+
+    tester.view.physicalSize = const Size(375, 667);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final controller = LightController(
+      store: _MemStore(
+        const LightDeviceConfig(
+          name: 'Living Room Batten',
+          ip: '192.168.100.123',
+          localKey: '0123456789abcdef',
+        ),
+      ),
+      clientFactory: (cfg) => _StubClient(cfg),
+    );
+    await controller.initialize();
+
+    await tester.pumpWidget(TuyaLightApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    expect(find.textContaining('Space: Power'), findsNothing);
     controller.dispose();
   });
 }
