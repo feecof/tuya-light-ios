@@ -44,6 +44,10 @@ class LightState {
   final String activeIp;
   final String? statusMessage;
 
+  /// Human-readable result of the most recent LAN discovery scan, surfaced in
+  /// the Diagnostics panel (null until a scan has run).
+  final String? lastScanResult;
+
   const LightState({
     this.isOn = false,
     this.mode = LightMode.white,
@@ -57,6 +61,7 @@ class LightState {
     this.connectionStatus = ConnectionStatus.disconnected,
     this.activeIp = '',
     this.statusMessage,
+    this.lastScanResult,
   });
 
   /// Color used for the OLED ambient radial glow & UI highlights.
@@ -96,6 +101,8 @@ class LightState {
     String? activeIp,
     String? statusMessage,
     bool clearStatusMessage = false,
+    String? lastScanResult,
+    bool clearLastScanResult = false,
   }) {
     return LightState(
       isOn: isOn ?? this.isOn,
@@ -112,6 +119,9 @@ class LightState {
       activeIp: activeIp ?? this.activeIp,
       statusMessage:
           clearStatusMessage ? null : (statusMessage ?? this.statusMessage),
+      lastScanResult: clearLastScanResult
+          ? null
+          : (lastScanResult ?? this.lastScanResult),
     );
   }
 }

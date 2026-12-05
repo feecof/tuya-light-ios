@@ -25,6 +25,13 @@ class LightController extends ChangeNotifier {
   DateTime? _lastAutoScanFailedAt;
   Future<String?>? _inFlightDiscovery;
 
+  /// Consecutive *quiet* background refresh misses while already connected.
+  /// Tolerated up to [_quietFailureTolerance] before demoting to offline, so a
+  /// transient cold-socket/power-save miss can't flap the UI (Phase 4.1
+  /// hotfix). Reset on any successful exchange or config change.
+  int _consecutiveQuietFailures = 0;
+  static const int _quietFailureTolerance = 3;
+
   LightController({
     SecureConfigStore? store,
     TuyaBulbClient Function(LightDeviceConfig config)? clientFactory,
@@ -36,6 +43,19 @@ class LightController extends ChangeNotifier {
   LightState get state => _state;
   LightDeviceConfig? get config => _config;
   bool get hasConfig => _config != null && _config!.localKey.isNotEmpty;
+
+  /// Live protocol diagnostics (retcode, DP map, failure kind) when the active
+  /// transport supports them; null for test doubles that don't opt in.
+  TuyaClientDiagnostics? get clientDiagnostics {
+    final c = _client;
+    // Explicit cast: Dart does not promote across unrelated interface types.
+    return c is TuyaClientDiagnostics ? c as TuyaClientDiagnostics : null;
+  }
+
+  /// True when the last exchange failed because the device rejected our local
+  /// key (wrong-key message instead of generic offline).
+  bool get lastFailureIsAuthKey =>
+      clientDiagnostics?.lastFailure == TuyaFailureKind.authFailed;
 
   /// Loads saved encrypted config & preferences and connects immediately if configured.
   Future<void> initialize({bool waitForInitialConnect = true}) async {
@@ -72,6 +92,10 @@ class LightController extends ChangeNotifier {
   }) async {
     _configGeneration++;
     _lastAutoScanFailedAt = null;
+    _consecutiveQuietFailures = 0;
+    // A pending debounced send targets the old device; drop it so we never
+    // fire a command at the previous config mid-switch.
+    _cancelPendingDebouncedSend();
     if (persistToStore) {
       await _store.saveConfig(newConfig);
     }
@@ -86,6 +110,7 @@ class LightController extends ChangeNotifier {
       activeIp: newConfig.ip,
       connectionStatus: ConnectionStatus.connecting,
       clearStatusMessage: true,
+      clearLastScanResult: true,
     );
     _notify();
 
@@ -160,6 +185,9 @@ class LightController extends ChangeNotifier {
       if (_disposed || gen != _configGeneration || token != _refreshToken) {
         return;
       }
+      _state = _state.copyWith(
+        lastScanResult: _describeScanResult(discoveredIp),
+      );
       if (discoveredIp != null && discoveredIp.isNotEmpty) {
         if (discoveredIp != client.config.ip) {
           final updated = client.config.copyWith(ip: discoveredIp);
@@ -177,12 +205,32 @@ class LightController extends ChangeNotifier {
     if (snapshot != null) {
       _reconcileSnapshot(snapshot);
     } else {
+      if (quiet &&
+          _state.connectionStatus == ConnectionStatus.connected &&
+          ++_consecutiveQuietFailures < _quietFailureTolerance) {
+        // Transient background miss (cold socket, bulb in power-save, device
+        // just resumed…): stay connected — the bulb still answers control
+        // commands — instead of flapping the UI to offline and back. Demote
+        // only after sustained misses (~3 consecutive ticks).
+        return;
+      }
+      _consecutiveQuietFailures = 0;
       _state = _state.copyWith(
         connectionStatus: ConnectionStatus.offline,
-        statusMessage: 'No response on LAN (${client.config.ip})',
+        statusMessage: lastFailureIsAuthKey
+            ? 'Wrong local key for ${client.config.ip} — check Setup'
+            : 'No response on LAN (${client.config.ip})',
       );
       _notify();
     }
+  }
+
+  /// Formats a discovery result for the Diagnostics panel.
+  static String _describeScanResult(String? discoveredIp) {
+    if (discoveredIp != null && discoveredIp.isNotEmpty) {
+      return 'Found device at $discoveredIp';
+    }
+    return 'No devices answered the LAN scan';
   }
 
   Future<String?> _coalescedDiscover(
@@ -202,6 +250,7 @@ class LightController extends ChangeNotifier {
   }
 
   void _reconcileSnapshot(BulbDpsSnapshot snap) {
+    _consecutiveQuietFailures = 0;
     final nextMode = snap.mode == 'colour' ? LightMode.colour : LightMode.white;
     Color nextBaseColor = _state.baseColor;
     if (snap.rgb != null && snap.rgb!.length == 3) {
@@ -510,6 +559,7 @@ class LightController extends ChangeNotifier {
     if (_disposed || gen != _configGeneration) return;
     if (ok) {
       _lastAutoScanFailedAt = null;
+      _consecutiveQuietFailures = 0;
       if (_state.connectionStatus != ConnectionStatus.connected) {
         _state = _state.copyWith(
           connectionStatus: ConnectionStatus.connected,
@@ -542,6 +592,9 @@ class LightController extends ChangeNotifier {
 
     final discoveredIp = await _coalescedDiscover(client, scanSeconds: 4);
     if (_disposed || gen != _configGeneration) return;
+    _state = _state.copyWith(
+      lastScanResult: _describeScanResult(discoveredIp),
+    );
     if (discoveredIp != null && discoveredIp.isNotEmpty) {
       if (discoveredIp != client.config.ip) {
         final updated = client.config.copyWith(ip: discoveredIp);
@@ -557,6 +610,7 @@ class LightController extends ChangeNotifier {
     if (_disposed || gen != _configGeneration) return;
     if (ok) {
       _lastAutoScanFailedAt = null;
+      _consecutiveQuietFailures = 0;
       _state = _state.copyWith(
         connectionStatus: ConnectionStatus.connected,
         clearStatusMessage: true,
@@ -565,7 +619,9 @@ class LightController extends ChangeNotifier {
       _lastAutoScanFailedAt = DateTime.now();
       _state = _state.copyWith(
         connectionStatus: ConnectionStatus.offline,
-        statusMessage: 'Offline · Tap to retry',
+        statusMessage: lastFailureIsAuthKey
+            ? 'Wrong local key · Open Setup'
+            : 'Offline · Tap to retry',
       );
     }
     _notify();

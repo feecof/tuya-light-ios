@@ -3,9 +3,23 @@ import 'dart:convert';
 /// Immutable configuration for the target Tuya WiFi smart light.
 class LightDeviceConfig {
   static const String defaultDeviceName = 'Room';
-  static const String defaultDeviceId = 'd7c4b8ba96d5622f0d1t1x';
-  static const String defaultIp = '192.168.7.3';
+
+  /// No device identity ships with the app. Users import their own
+  /// `tuyadevices.json` or paste a local key; a missing device ID is fine —
+  /// TCP-sweep discovery + local-key verification still find the bulb.
+  static const String defaultDeviceId = '';
+  static const String defaultIp = '';
   static const double defaultVersion = 3.5;
+
+  /// A legacy hardcoded device ID from an early revision of this app. Kept
+  /// only so configs saved by those versions don't get UDP gwId-matched
+  /// against someone else's device.
+  static const String legacyPlaceholderDeviceId = 'd7c4b8ba96d5622f0d1t1x';
+
+  /// True when this config has no usable device identity (missing, or the
+  /// legacy placeholder) — UDP gwId filtering must be skipped for these.
+  bool get hasTrustedDeviceId =>
+      deviceId.isNotEmpty && deviceId != legacyPlaceholderDeviceId;
 
   final String name;
   final String deviceId;
@@ -46,12 +60,11 @@ class LightDeviceConfig {
       };
 
   factory LightDeviceConfig.fromJson(Map<String, dynamic> json) {
-    final id =
-        (json['id'] ?? json['dev_id'] ?? json['device_id'] ?? defaultDeviceId)
-            .toString()
-            .trim();
+    final id = (json['id'] ?? json['dev_id'] ?? json['device_id'] ?? '')
+        .toString()
+        .trim();
     final key = (json['local_key'] ?? json['key'] ?? '').toString().trim();
-    final ip = (json['ip'] ?? defaultIp).toString().trim();
+    final ip = (json['ip'] ?? '').toString().trim();
     final name = (json['name'] ?? defaultDeviceName).toString().trim();
     final rawVer = json['version'];
     final version = rawVer is num
@@ -60,8 +73,8 @@ class LightDeviceConfig {
 
     return LightDeviceConfig(
       name: name.isEmpty ? defaultDeviceName : name,
-      deviceId: id.isEmpty ? defaultDeviceId : id,
-      ip: ip.isEmpty ? defaultIp : ip,
+      deviceId: id,
+      ip: ip,
       localKey: key,
       version: version,
     );

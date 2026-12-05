@@ -82,9 +82,13 @@ class _TactileSliderState extends State<TactileSlider> {
               final width = constraints.maxWidth;
               final trackWidth = width > 24 ? width - 24 : 0.0;
 
+              // The 24 px thumb travels over `width - 24`, so pointer input
+              // must be mapped over the same travel space or taps land at a
+              // different value than where the thumb visually sits.
               double valueFor(Offset localPos) {
-                if (width <= 0) return clamped;
-                final t = (localPos.dx / width).clamp(0.0, 1.0);
+                final travel = width - 24;
+                if (travel <= 0) return clamped;
+                final t = ((localPos.dx - 12) / travel).clamp(0.0, 1.0);
                 return widget.min + t * (safeMax - widget.min);
               }
 

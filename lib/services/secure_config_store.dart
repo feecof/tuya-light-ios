@@ -9,11 +9,11 @@ class SecureConfigStore {
 
   final FlutterSecureStorage _storage;
 
+  // Platform-neutral: flutter_secure_storage picks the right backend per
+  // platform (Keychain on iOS/macOS, Keystore on Android, Credential Manager
+  // on Windows). The explicit AndroidOptions() was dead weight.
   SecureConfigStore({FlutterSecureStorage? storage})
-      : _storage = storage ??
-            const FlutterSecureStorage(
-              aOptions: AndroidOptions(),
-            );
+      : _storage = storage ?? const FlutterSecureStorage();
 
   Future<LightDeviceConfig?> loadConfig() async {
     final raw = await _storage.read(key: _configKey);

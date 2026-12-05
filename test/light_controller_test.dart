@@ -35,7 +35,7 @@ class _InMemoryStore extends SecureConfigStore {
   }
 }
 
-class _FakeTuyaClient implements TuyaBulbClient {
+class _FakeTuyaClient implements TuyaBulbClient, TuyaClientDiagnostics {
   @override
   LightDeviceConfig config;
 
@@ -44,6 +44,14 @@ class _FakeTuyaClient implements TuyaBulbClient {
   bool failCommandsOnInitialIp = false;
   bool failNextCommand = false;
   final List<String> log = [];
+
+  // Phase 4 diagnostics surface (opt-in via TuyaClientDiagnostics).
+  @override
+  TuyaFailureKind? lastFailure;
+  @override
+  int? lastRetcode;
+  @override
+  Map<String, dynamic> dpMap = const {'switch': '20', 'brightness': '22'};
 
   _FakeTuyaClient(this.config);
 
@@ -175,6 +183,39 @@ void main() {
       controller.dispose();
     });
 
+    test('applying a new device config cancels pending debounced sends',
+        () async {
+      // Bug #7 regression: a queued drag send targeted the old config must
+      // not fire after the user switches device configuration.
+      final store = _InMemoryStore(storedConfig: testConfig);
+      late _FakeTuyaClient fake;
+      final controller = LightController(
+        store: store,
+        debounceDuration: const Duration(milliseconds: 80),
+        clientFactory: (cfg) {
+          fake = _FakeTuyaClient(cfg)
+            ..nextStatus = const BulbDpsSnapshot(
+              isOn: true,
+              mode: 'white',
+              brightnessPercent: 50,
+              cctPercent: 14,
+            );
+          return fake;
+        },
+      );
+
+      await controller.initialize();
+      fake.log.clear();
+
+      controller.updateBrightness(60, isFinal: false);
+
+      await controller.applyDeviceConfig(testConfig.copyWith(ip: '192.168.7.99'));
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+
+      expect(fake.log.where((entry) => entry.startsWith('white:')), isEmpty);
+      controller.dispose();
+    });
+
     test('one-touch Candle Amber applies RGB assist and powers on', () async {
       final store = _InMemoryStore(storedConfig: testConfig);
       late _FakeTuyaClient fake;
@@ -202,6 +243,73 @@ void main() {
       expect(controller.state.isCandleAssist, isTrue);
       expect(fake.log, ['color:255,147,41:true']);
       controller.dispose();
+    });
+
+    test('offline messaging distinguishes wrong local key and tracks scans',
+        () async {
+      final store = _InMemoryStore(storedConfig: testConfig);
+      late _FakeTuyaClient fake;
+      final controller = LightController(
+        store: store,
+        clientFactory: (cfg) => fake = _FakeTuyaClient(cfg),
+      );
+
+      await controller.initialize();
+      expect(controller.state.connectionStatus, ConnectionStatus.offline);
+      expect(
+        controller.state.statusMessage,
+        contains('No response on LAN'),
+      );
+      expect(
+        controller.state.lastScanResult,
+        'No devices answered the LAN scan',
+      );
+
+      // Device answers but rejects our key → actionable wrong-key message.
+      fake.lastFailure = TuyaFailureKind.authFailed;
+      await controller.refreshStatus(force: true);
+      expect(controller.state.statusMessage, contains('Wrong local key'));
+      expect(controller.lastFailureIsAuthKey, isTrue);
+      controller.dispose();
+    });
+
+    test('quiet background misses do not flap a connected session', () async {
+      final store = _InMemoryStore(storedConfig: testConfig);
+      late _FakeTuyaClient fake;
+      final controller = LightController(
+        store: store,
+        clientFactory: (cfg) => fake = _FakeTuyaClient(cfg)
+          ..nextStatus = const BulbDpsSnapshot(
+            isOn: true,
+            mode: 'white',
+            brightnessPercent: 100,
+            cctPercent: 0,
+          ),
+      );
+      addTearDown(controller.dispose);
+
+      await controller.initialize();
+      expect(controller.state.connectionStatus, ConnectionStatus.connected);
+
+      // Phase 4.1: transient background misses are tolerated — a single failed
+      // quiet refresh must not flip a working session to offline.
+      fake.nextStatus = null;
+      await controller.refreshStatus(allowDiscoveryFallback: false, quiet: true);
+      await controller.refreshStatus(allowDiscoveryFallback: false, quiet: true);
+      expect(controller.state.connectionStatus, ConnectionStatus.connected);
+
+      // Sustained misses (third consecutive) demote.
+      await controller.refreshStatus(allowDiscoveryFallback: false, quiet: true);
+      expect(controller.state.connectionStatus, ConnectionStatus.offline);
+
+      // A success resets the counter: two more misses stay connected.
+      fake.nextStatus = const BulbDpsSnapshot(isOn: true, mode: 'white');
+      await controller.refreshStatus(allowDiscoveryFallback: false, quiet: true);
+      expect(controller.state.connectionStatus, ConnectionStatus.connected);
+      fake.nextStatus = null;
+      await controller.refreshStatus(allowDiscoveryFallback: false, quiet: true);
+      await controller.refreshStatus(allowDiscoveryFallback: false, quiet: true);
+      expect(controller.state.connectionStatus, ConnectionStatus.connected);
     });
 
     test('falls back to UDP discovery when saved IP times out', () async {
