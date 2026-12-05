@@ -41,6 +41,14 @@ class _SetupScreenState extends State<SetupScreen> {
   String? _scanFeedback;
   String? _loadedFileName;
 
+  // Track which detail fields the user actually typed in, so importing a
+  // tuyadevices.json never gets clobbered by prefilled placeholder values
+  // (and vice-versa) when building the draft config.
+  bool _nameEdited = false;
+  bool _deviceIdEdited = false;
+  bool _ipEdited = false;
+  bool _versionEdited = false;
+
   @override
   void initState() {
     super.initState();
@@ -136,14 +144,14 @@ class _SetupScreenState extends State<SetupScreen> {
 
   LightDeviceConfig _buildDraftConfig() {
     final raw = _importController.text.trim();
-    final preferredId = _deviceIdController.text.trim().isEmpty
-        ? LightDeviceConfig.defaultDeviceId
-        : _deviceIdController.text.trim();
-    final fallbackIp = _ipController.text.trim().isEmpty
-        ? LightDeviceConfig.defaultIp
-        : _ipController.text.trim();
-    final fallbackVer = double.tryParse(_versionController.text.trim()) ??
-        LightDeviceConfig.defaultVersion;
+    final typedId = _deviceIdController.text.trim();
+    final typedIp = _ipController.text.trim();
+    final typedVersion = double.tryParse(_versionController.text.trim());
+    final preferredId =
+        typedId.isEmpty ? LightDeviceConfig.defaultDeviceId : typedId;
+    final fallbackIp =
+        typedIp.isEmpty ? LightDeviceConfig.defaultIp : typedIp;
+    final fallbackVer = typedVersion ?? LightDeviceConfig.defaultVersion;
 
     final parsed = LightDeviceConfig.parseImportInput(
       raw,
@@ -152,13 +160,17 @@ class _SetupScreenState extends State<SetupScreen> {
       fallbackVersion: fallbackVer,
     );
 
+    // Only override values that came from the import with detail fields the
+    // user explicitly edited; parsed JSON values win otherwise.
+    final typedName = _nameController.text.trim();
     return parsed.copyWith(
-      name: _nameController.text.trim().isEmpty
-          ? parsed.name
-          : _nameController.text.trim(),
-      deviceId: preferredId,
-      ip: fallbackIp,
-      version: fallbackVer,
+      name: _nameEdited && typedName.isNotEmpty ? typedName : parsed.name,
+      deviceId:
+          _deviceIdEdited && typedId.isNotEmpty ? typedId : parsed.deviceId,
+      ip: _ipEdited && typedIp.isNotEmpty ? typedIp : parsed.ip,
+      version: _versionEdited && typedVersion != null
+          ? typedVersion
+          : parsed.version,
     );
   }
 
@@ -432,11 +444,15 @@ class _SetupScreenState extends State<SetupScreen> {
                                         _SmallField(
                                           label: 'Name',
                                           controller: _nameController,
+                                          onChanged: () => setState(
+                                              () => _nameEdited = true),
                                         ),
                                         const SizedBox(height: 8),
                                         _SmallField(
                                           label: 'Device ID',
                                           controller: _deviceIdController,
+                                          onChanged: () => setState(
+                                              () => _deviceIdEdited = true),
                                         ),
                                         const SizedBox(height: 8),
                                         Row(
@@ -446,13 +462,19 @@ class _SetupScreenState extends State<SetupScreen> {
                                               child: _SmallField(
                                                 label: 'LAN IP',
                                                 controller: _ipController,
+                                                onChanged: () => setState(
+                                                    () => _ipEdited = true),
                                               ),
                                             ),
                                             const SizedBox(width: 8),
                                             Expanded(
                                               child: _SmallField(
                                                 label: 'Version',
-                                                controller: _versionController,
+                                                controller:
+                                                    _versionController,
+                                                onChanged: () => setState(
+                                                    () => _versionEdited =
+                                                        true),
                                               ),
                                             ),
                                           ],
@@ -618,13 +640,19 @@ class _SetupScreenState extends State<SetupScreen> {
 class _SmallField extends StatelessWidget {
   final String label;
   final TextEditingController controller;
+  final VoidCallback? onChanged;
 
-  const _SmallField({required this.label, required this.controller});
+  const _SmallField({
+    required this.label,
+    required this.controller,
+    this.onChanged,
+  });
 
   @override
   Widget build(BuildContext context) {
     return TextField(
       controller: controller,
+      onChanged: (_) => onChanged?.call(),
       style: const TextStyle(fontSize: 12.5, color: Color(0xFFE4E8F1)),
       decoration: InputDecoration(
         labelText: label,

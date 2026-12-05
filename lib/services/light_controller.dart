@@ -72,6 +72,9 @@ class LightController extends ChangeNotifier {
   }) async {
     _configGeneration++;
     _lastAutoScanFailedAt = null;
+    // A pending debounced send targets the old device; drop it so we never
+    // fire a command at the previous config mid-switch.
+    _cancelPendingDebouncedSend();
     if (persistToStore) {
       await _store.saveConfig(newConfig);
     }

@@ -520,6 +520,9 @@ class DesktopTrayService with WindowListener, TrayListener {
   // Close & Minimize buttons hide cleanly to tray without lingering taskbar entries.
   @override
   void onWindowClose() {
+    // Guard: window_manager may still fire onWindowClose while we are tearing
+    // down (destroy() path) — hide-to-tray during disposal is a reentrancy trap.
+    if (_isDisposing) return;
     unawaited(hideToTray());
   }
 

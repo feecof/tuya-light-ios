@@ -209,7 +209,13 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
       if (response == null || response.containsKey('Error')) {
         return null;
       }
-      return _parseSnapshot(response);
+      try {
+        return _parseSnapshot(response);
+      } catch (_) {
+        // Unexpected firmware payload shape: treat as "no status" rather than
+        // letting the error escape as an unhandled async failure.
+        return null;
+      }
     });
   }
 
@@ -326,7 +332,8 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
     final cctDp = dpset['colourtemp']?.toString();
     final colourDp = dpset['colour']?.toString();
 
-    final isOn = switchDp != null ? dps[switchDp] as bool? : null;
+    final isOn =
+        switchDp != null ? coerceBoolDp(dps[switchDp]) : null;
     final mode = modeDp != null ? dps[modeDp]?.toString() : null;
 
     int? brightnessPct;
@@ -365,6 +372,22 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
       hsv: hsv,
       bulbType: _bulbHelper.bulbType,
     );
+  }
+
+  /// Coerces a switch DP value to bool. Some firmwares report the switch as
+  /// int 0/1 (or numeric/string) instead of a JSON bool; a strict `as bool?`
+  /// cast would throw and kill the whole status query.
+  static bool? coerceBoolDp(Object? value) {
+    if (value is bool) return value;
+    if (value is num) return value != 0;
+    if (value is String) {
+      final lower = value.toLowerCase().trim();
+      if (lower == 'true') return true;
+      if (lower == 'false') return false;
+      final asNum = num.tryParse(lower);
+      if (asNum != null) return asNum != 0;
+    }
+    return null;
   }
 
   @override

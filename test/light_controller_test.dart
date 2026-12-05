@@ -175,6 +175,39 @@ void main() {
       controller.dispose();
     });
 
+    test('applying a new device config cancels pending debounced sends',
+        () async {
+      // Bug #7 regression: a queued drag send targeted the old config must
+      // not fire after the user switches device configuration.
+      final store = _InMemoryStore(storedConfig: testConfig);
+      late _FakeTuyaClient fake;
+      final controller = LightController(
+        store: store,
+        debounceDuration: const Duration(milliseconds: 80),
+        clientFactory: (cfg) {
+          fake = _FakeTuyaClient(cfg)
+            ..nextStatus = const BulbDpsSnapshot(
+              isOn: true,
+              mode: 'white',
+              brightnessPercent: 50,
+              cctPercent: 14,
+            );
+          return fake;
+        },
+      );
+
+      await controller.initialize();
+      fake.log.clear();
+
+      controller.updateBrightness(60, isFinal: false);
+
+      await controller.applyDeviceConfig(testConfig.copyWith(ip: '192.168.7.99'));
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+
+      expect(fake.log.where((entry) => entry.startsWith('white:')), isEmpty);
+      controller.dispose();
+    });
+
     test('one-touch Candle Amber applies RGB assist and powers on', () async {
       final store = _InMemoryStore(storedConfig: testConfig);
       late _FakeTuyaClient fake;
