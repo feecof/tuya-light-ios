@@ -93,7 +93,9 @@ String formatTrayTooltip(LightController controller) {
       case ConnectionStatus.scanning:
         text = '$name · Relocating on LAN…';
       case ConnectionStatus.offline:
-        text = '$name · Offline';
+        text = controller.lastFailureIsAuthKey
+            ? '$name · Wrong local key'
+            : '$name · Offline';
       case ConnectionStatus.disconnected:
         text = '$name · Disconnected';
       case ConnectionStatus.connected:
@@ -288,6 +290,55 @@ List<TrayMenuSpecItem> buildTrayMenuSpec(
   ];
 }
 
+/// Exponential backoff tracker for desktop offline auto-recovery (Phase 4):
+/// the first retry fires as soon as the background tick sees us offline
+/// (gated by [base], 30 s), doubling per failed attempt up to [cap] (2 min).
+/// Mirrors the controller's 5 s scan spam-cooldown idea, but for the slow
+/// always-on desktop timer instead of user-initiated commands.
+@visibleForTesting
+class OfflineRetryBackoff {
+  OfflineRetryBackoff({
+    this.base = const Duration(seconds: 30),
+    this.cap = const Duration(minutes: 2),
+  });
+
+  final Duration base;
+  final Duration cap;
+
+  int _failedAttempts = 0;
+  DateTime? _lastRetryAt;
+
+  int get failedAttempts => _failedAttempts;
+
+  /// Delay to wait after [_failedAttempts] consecutive failures: 30 s, 60 s,
+  /// then capped at 2 min.
+  Duration get nextDelay {
+    var ms = base.inMilliseconds;
+    for (var i = 0; i < _failedAttempts; i++) {
+      ms *= 2;
+      if (ms >= cap.inMilliseconds) return cap;
+    }
+    return ms >= cap.inMilliseconds ? cap : Duration(milliseconds: ms);
+  }
+
+  bool shouldRetry(DateTime now) {
+    final last = _lastRetryAt;
+    if (last == null) return true;
+    return now.difference(last) >= nextDelay;
+  }
+
+  void recordRetry(DateTime now) {
+    _lastRetryAt = now;
+    _failedAttempts++;
+  }
+
+  /// Clears the backoff once the link is healthy again.
+  void reset() {
+    _failedAttempts = 0;
+    _lastRetryAt = null;
+  }
+}
+
 /// Manages the compact Windows desktop window (`400x700`), minimize-to-tray
 /// behavior, foreground focus restoration, and foreground-safe tray right-click
 /// quick actions. No-op off Windows (iOS/macOS/Android/Web untouched).
@@ -303,6 +354,7 @@ class DesktopTrayService with WindowListener, TrayListener {
   String? _lastTooltip;
   String? _lastIconAsset;
   Timer? _backgroundSyncTimer;
+  final OfflineRetryBackoff _offlineBackoff = OfflineRetryBackoff();
 
   DesktopTrayService({required this.controller});
 
@@ -349,17 +401,7 @@ class DesktopTrayService with WindowListener, TrayListener {
 
     _backgroundSyncTimer = Timer.periodic(
       const Duration(seconds: 45),
-      (_) {
-        if (_isDisposing || !controller.hasConfig) return;
-        if (controller.state.connectionStatus == ConnectionStatus.connected) {
-          unawaited(
-            controller.refreshStatus(
-              allowDiscoveryFallback: false,
-              quiet: true,
-            ),
-          );
-        }
-      },
+      (_) => handleBackgroundSyncTick(),
     );
 
     await _initTray();
@@ -388,7 +430,46 @@ class DesktopTrayService with WindowListener, TrayListener {
   }
 
   void _onLightStateChanged() {
+    if (controller.state.connectionStatus == ConnectionStatus.connected) {
+      _offlineBackoff.reset();
+    }
     unawaited(_refreshTrayMetadata());
+  }
+
+  /// One tick of the 45 s background sync timer. Extracted (and visible for
+  /// tests) so the connected-refresh and offline-recovery branches can be
+  /// exercised without a real platform timer.
+  ///
+  /// Connected → quiet reconcile. Offline/disconnected → slow zero-touch retry
+  /// (LAN discovery fallback allowed) gated by [OfflineRetryBackoff] so we
+  /// never hammer a switched-off bulb with full-subnet scans.
+  @visibleForTesting
+  void handleBackgroundSyncTick() {
+    if (_isDisposing || !controller.hasConfig) return;
+    final status = controller.state.connectionStatus;
+    if (status == ConnectionStatus.connected) {
+      _offlineBackoff.reset();
+      unawaited(
+        controller.refreshStatus(
+          allowDiscoveryFallback: false,
+          quiet: true,
+        ),
+      );
+      return;
+    }
+    if (status == ConnectionStatus.offline ||
+        status == ConnectionStatus.disconnected) {
+      final now = DateTime.now();
+      if (_offlineBackoff.shouldRetry(now)) {
+        _offlineBackoff.recordRetry(now);
+        unawaited(
+          controller.refreshStatus(
+            allowDiscoveryFallback: true,
+            quiet: true,
+          ),
+        );
+      }
+    }
   }
 
   Future<void> showWindow() async {

@@ -35,7 +35,7 @@ class _InMemoryStore extends SecureConfigStore {
   }
 }
 
-class _FakeTuyaClient implements TuyaBulbClient {
+class _FakeTuyaClient implements TuyaBulbClient, TuyaClientDiagnostics {
   @override
   LightDeviceConfig config;
 
@@ -44,6 +44,14 @@ class _FakeTuyaClient implements TuyaBulbClient {
   bool failCommandsOnInitialIp = false;
   bool failNextCommand = false;
   final List<String> log = [];
+
+  // Phase 4 diagnostics surface (opt-in via TuyaClientDiagnostics).
+  @override
+  TuyaFailureKind? lastFailure;
+  @override
+  int? lastRetcode;
+  @override
+  Map<String, dynamic> dpMap = const {'switch': '20', 'brightness': '22'};
 
   _FakeTuyaClient(this.config);
 
@@ -234,6 +242,34 @@ void main() {
       expect(controller.state.isOn, isTrue);
       expect(controller.state.isCandleAssist, isTrue);
       expect(fake.log, ['color:255,147,41:true']);
+      controller.dispose();
+    });
+
+    test('offline messaging distinguishes wrong local key and tracks scans',
+        () async {
+      final store = _InMemoryStore(storedConfig: testConfig);
+      late _FakeTuyaClient fake;
+      final controller = LightController(
+        store: store,
+        clientFactory: (cfg) => fake = _FakeTuyaClient(cfg),
+      );
+
+      await controller.initialize();
+      expect(controller.state.connectionStatus, ConnectionStatus.offline);
+      expect(
+        controller.state.statusMessage,
+        contains('No response on LAN'),
+      );
+      expect(
+        controller.state.lastScanResult,
+        'No devices answered the LAN scan',
+      );
+
+      // Device answers but rejects our key → actionable wrong-key message.
+      fake.lastFailure = TuyaFailureKind.authFailed;
+      await controller.refreshStatus(force: true);
+      expect(controller.state.statusMessage, contains('Wrong local key'));
+      expect(controller.lastFailureIsAuthKey, isTrue);
       controller.dispose();
     });
 

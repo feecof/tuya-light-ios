@@ -37,6 +37,19 @@ class LightController extends ChangeNotifier {
   LightDeviceConfig? get config => _config;
   bool get hasConfig => _config != null && _config!.localKey.isNotEmpty;
 
+  /// Live protocol diagnostics (retcode, DP map, failure kind) when the active
+  /// transport supports them; null for test doubles that don't opt in.
+  TuyaClientDiagnostics? get clientDiagnostics {
+    final c = _client;
+    // Explicit cast: Dart does not promote across unrelated interface types.
+    return c is TuyaClientDiagnostics ? c as TuyaClientDiagnostics : null;
+  }
+
+  /// True when the last exchange failed because the device rejected our local
+  /// key (wrong-key message instead of generic offline).
+  bool get lastFailureIsAuthKey =>
+      clientDiagnostics?.lastFailure == TuyaFailureKind.authFailed;
+
   /// Loads saved encrypted config & preferences and connects immediately if configured.
   Future<void> initialize({bool waitForInitialConnect = true}) async {
     final saved = await _store.loadConfig();
@@ -89,6 +102,7 @@ class LightController extends ChangeNotifier {
       activeIp: newConfig.ip,
       connectionStatus: ConnectionStatus.connecting,
       clearStatusMessage: true,
+      clearLastScanResult: true,
     );
     _notify();
 
@@ -163,6 +177,9 @@ class LightController extends ChangeNotifier {
       if (_disposed || gen != _configGeneration || token != _refreshToken) {
         return;
       }
+      _state = _state.copyWith(
+        lastScanResult: _describeScanResult(discoveredIp),
+      );
       if (discoveredIp != null && discoveredIp.isNotEmpty) {
         if (discoveredIp != client.config.ip) {
           final updated = client.config.copyWith(ip: discoveredIp);
@@ -182,10 +199,20 @@ class LightController extends ChangeNotifier {
     } else {
       _state = _state.copyWith(
         connectionStatus: ConnectionStatus.offline,
-        statusMessage: 'No response on LAN (${client.config.ip})',
+        statusMessage: lastFailureIsAuthKey
+            ? 'Wrong local key for ${client.config.ip} — check Setup'
+            : 'No response on LAN (${client.config.ip})',
       );
       _notify();
     }
+  }
+
+  /// Formats a discovery result for the Diagnostics panel.
+  static String _describeScanResult(String? discoveredIp) {
+    if (discoveredIp != null && discoveredIp.isNotEmpty) {
+      return 'Found device at $discoveredIp';
+    }
+    return 'No devices answered the LAN scan';
   }
 
   Future<String?> _coalescedDiscover(
@@ -545,6 +572,9 @@ class LightController extends ChangeNotifier {
 
     final discoveredIp = await _coalescedDiscover(client, scanSeconds: 4);
     if (_disposed || gen != _configGeneration) return;
+    _state = _state.copyWith(
+      lastScanResult: _describeScanResult(discoveredIp),
+    );
     if (discoveredIp != null && discoveredIp.isNotEmpty) {
       if (discoveredIp != client.config.ip) {
         final updated = client.config.copyWith(ip: discoveredIp);
@@ -568,7 +598,9 @@ class LightController extends ChangeNotifier {
       _lastAutoScanFailedAt = DateTime.now();
       _state = _state.copyWith(
         connectionStatus: ConnectionStatus.offline,
-        statusMessage: 'Offline · Tap to retry',
+        statusMessage: lastFailureIsAuthKey
+            ? 'Wrong local key · Open Setup'
+            : 'Offline · Tap to retry',
       );
     }
     _notify();

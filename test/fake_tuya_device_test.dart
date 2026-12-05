@@ -135,6 +135,53 @@ void main() {
       // Handshake HMAC fails → connection dropped → queryStatus null.
       final snap = await client.queryStatus();
       expect(snap, isNull);
+      // Phase 4: the failure is classified as auth, not plain unreachable.
+      expect(client.lastFailure, TuyaFailureKind.authFailed);
+    });
+  });
+
+  group('Phase 4: failure classification & diagnostics', () {
+    test('a dead host is classified unreachable, not an auth failure',
+        () async {
+      final (fake, unusedClient) = await boot(version: 3.5);
+      final deadPort = fake.port;
+      await fake.stop(); // port now closed → instant connection refused
+      addTearDown(unusedClient.dispose);
+
+      final client = LiveTuyaBulbClient(
+        config: LightDeviceConfig(
+          ip: '127.0.0.1',
+          localKey: localKey,
+          version: 3.5,
+          deviceId: 'fake-bulb-device',
+        ),
+        port: deadPort,
+        connectionTimeout: const Duration(seconds: 1),
+      );
+      addTearDown(client.dispose);
+
+      expect(await client.queryStatus(), isNull);
+      expect(client.lastFailure, TuyaFailureKind.unreachable);
+    });
+
+    test('diagnostics expose the DP map and the parsed 55AA retcode',
+        () async {
+      final (fake, client) = await boot(version: 3.4);
+      addTearDown(() async {
+        await client.dispose();
+        await fake.stop();
+      });
+
+      expect(client.lastFailure, isNull);
+      expect(client.lastRetcode, isNull);
+      expect(client.dpMap['switch'], '20');
+      expect(client.dpMap['brightness'], '22');
+
+      final snap = await client.queryStatus();
+      expect(snap, isNotNull);
+      // The fake's 55AA responses carry a plaintext retcode prefix of 0.
+      expect(client.lastRetcode, 0);
+      expect(client.lastFailure, isNull);
     });
   });
 

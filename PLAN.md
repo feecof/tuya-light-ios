@@ -153,20 +153,42 @@ Target: small diffs, existing tests still pass, add a regression test per fix.
 
 ## Phase 4 — UX / resilience polish
 
-- [ ] **Offline auto-recovery on desktop**: tray `_backgroundSyncTimer` currently
-      only syncs when `connected`. Add slow offline retry w/ backoff (e.g. 30 s →
-      2 min cap) reusing the existing 5 s spam-cooldown pattern.
-- [ ] **Tray left-click safety**: consider requiring the window to be hidden, or
-      add a setting "left-click = toggle / show window" (owner preference).
-- [ ] **Wrong-key vs unreachable**: differentiate in `_parseSnapshot`/error path —
-      if a device answers on the IP but auth fails, show "Wrong local key" instead
-      of generic offline.
-- [ ] **Diagnostics panel** (settings): bulbType, active IP, version, last retcode,
-      last scan result, DP map summary. Data is already parsed; just surface it.
-- [ ] `LightState.copyWith`: add clear-flags for `bulbType`/`activeIp` if needed
-      by diagnostics/reset flows.
-- [ ] `SecureConfigStore`: replace unused `AndroidOptions()` with platform-neutral
-      `const FlutterSecureStorage()`.
+> **Status: DONE** (left-click safety deferred to owner) — 7 new tests;
+> suite 74/74, `flutter analyze` clean.
+
+- [x] **Offline auto-recovery on desktop**: `OfflineRetryBackoff` (30 s → 60 s
+      → 2 min cap) gates the tray's 45 s `_backgroundSyncTimer`, now extracted
+      as `handleBackgroundSyncTick()` (`@visibleForTesting`): connected → quiet
+      reconcile + backoff reset; offline/disconnected → slow quiet refresh with
+      LAN-discovery fallback, never more often than the backoff allows. Reset
+      also fires from `_onLightStateChanged` when the link recovers. Unit +
+      behavior tests in `desktop_tray_service_test.dart`.
+- [ ] **Tray left-click safety**: *deferred — owner preference.* Current
+      "left-click = toggle power" behavior is intentional, documented in code,
+      and covered by tests; changing it (hide-window requirement or a setting)
+      awaits an owner decision.
+- [x] **Wrong-key vs unreachable**: new `TuyaFailureKind { unreachable,
+      authFailed }` + `TuyaClientDiagnostics` interface (kept off the core
+      `TuyaBulbClient` so test doubles opt in). `LiveTuyaBulbClient` classifies
+      every failed exchange (TinyTuyaException → auth; socket/timeout/decode →
+      unreachable) and clears it on success; `_ensureConnected` now converts any
+      post-TCP handshake failure into `TinyTuyaException` (with a wrong key the
+      device can't decrypt the negotiation request and stays silent). Controller
+      shows "Wrong local key for <ip> — check Setup" / "Wrong local key · Open
+      Setup" instead of generic offline; tray tooltip says "Wrong local key".
+- [x] **Diagnostics panel** (settings): new `lib/ui/widgets/diagnostics_panel.dart`
+      collapsible card wired into `SetupScreen` (via `app.dart`) when editing a
+      saved config — connection status (+ wrong-key flag), active IP, protocol
+      version, bulbType, last device retcode (parsed from 55AA frames, new
+      `lastRetcode`), last LAN scan result (new `LightState.lastScanResult`,
+      tracked in both discovery paths), and DP role→ID map summary (new `dpMap`
+      on the client). Widget tests cover collapse/expand + live wrong-key state.
+- [x] `LightState.copyWith`: clear-flags for `bulbType`/`activeIp` turned out
+      unnecessary (reset flow replaces state wholesale); added
+      `clearLastScanResult` for the new diagnostics field, cleared on
+      `applyDeviceConfig`.
+- [x] `SecureConfigStore`: platform-neutral `const FlutterSecureStorage()`
+      (dead `AndroidOptions()` removed).
 
 ## Phase 5 — Feature additions (owner sign-off required; pick subset)
 

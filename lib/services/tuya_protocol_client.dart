@@ -56,13 +56,40 @@ abstract class TuyaBulbClient {
   Future<void> dispose();
 }
 
+/// Why the most recent LAN exchange with a bulb failed.
+enum TuyaFailureKind {
+  /// No TCP route / timeout — the device did not answer on the saved IP.
+  unreachable,
+
+  /// The device answered but rejected our credentials (bad local key, or a
+  /// failed v3.4/v3.5 session-key negotiation HMAC).
+  authFailed,
+}
+
+/// Optional live diagnostics surface for the settings Diagnostics panel.
+///
+/// Kept separate from [TuyaBulbClient] so the core transport interface stays
+/// small and test doubles only opt in when they want to exercise the
+/// diagnostics-driven UI paths.
+abstract interface class TuyaClientDiagnostics {
+  /// Why the most recent exchange failed; null when healthy or unknown.
+  TuyaFailureKind? get lastFailure;
+
+  /// Device retcode parsed from the last 55AA response frame (0 = success),
+  /// or null when unavailable (6699 frames, no response yet).
+  int? get lastRetcode;
+
+  /// Current DP role→ID map used to build commands (e.g. switch→'20').
+  Map<String, dynamic> get dpMap;
+}
+
 /// Production Tuya LAN client supporting v3.1-v3.5 (AES-128-GCM for v3.5).
 ///
 /// Uses `tinytuya: ^0.1.1` for [BulbDevice] DP schema detection (`A`/`B`/`C`),
 /// hex/HSV color encoding, [AESCipher], [Device.generatePayload], and UDP
 /// [deviceScan], while managing a serialized persistent socket window and
 /// avoiding the double-`dps` wrapping in `tinytuya` 0.1.1 `setMultipleValues`.
-class LiveTuyaBulbClient implements TuyaBulbClient {
+class LiveTuyaBulbClient implements TuyaBulbClient, TuyaClientDiagnostics {
   static const int _prefix55aa = 0x000055AA;
   static const int _prefix6699 = 0x00006699;
 
@@ -98,6 +125,19 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
   Uint8List? _localNonce;
   Uint8List? _remoteNonce;
   bool _sessionNegotiated = false;
+
+  TuyaFailureKind? _lastFailure;
+  int? _lastRetcode;
+
+  @override
+  TuyaFailureKind? get lastFailure => _lastFailure;
+
+  @override
+  int? get lastRetcode => _lastRetcode;
+
+  @override
+  Map<String, dynamic> get dpMap =>
+      Map<String, dynamic>.unmodifiable(_bulbHelper.dpset);
 
   final Duration connectionTimeout;
   final Duration idleSocketTtl;
@@ -683,17 +723,32 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
         sentSeq,
         expectJsonPayload: expectJsonPayload,
       );
+      final retcode = frame.retcode;
+      if (retcode != null) {
+        _lastRetcode = retcode;
+      }
 
       if (frame.payload.isEmpty) {
+        _lastFailure = null;
         return {'success': true};
       }
       final decoded = await _decodePayload(frame.payload);
       if (!expectJsonPayload && decoded.isEmpty) {
+        _lastFailure = null;
         return {'success': true};
       }
+      _lastFailure = null;
       return decoded;
-    } catch (_) {
+    } catch (err) {
       await _closeSocketSafe();
+      // Phase 4: remember *why* the exchange failed so the UI can tell
+      // "wrong local key" apart from "device unreachable". tinytuya throws
+      // TinyTuyaException for bad key length / failed session-key negotiation;
+      // everything else (SocketException, timeouts, decode errors) means the
+      // device simply did not answer.
+      _lastFailure = err is TinyTuyaException
+          ? TuyaFailureKind.authFailed
+          : TuyaFailureKind.unreachable;
       // Only retry once when an existing persistent socket dropped mid-flight;
       // fresh connection timeouts fail fast so Zero-Touch IP Relocation begins immediately.
       if (attempt < 1 && hadSocket) {
@@ -789,7 +844,18 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
     );
 
     if (_config.version >= 3.4 && !_sessionNegotiated) {
-      final ok = await _negotiateSessionKey();
+      final bool ok;
+      try {
+        ok = await _negotiateSessionKey();
+      } catch (e) {
+        // TCP connected but the encrypted handshake never completed. With a
+        // wrong local key the device cannot decrypt our negotiation request
+        // and either stays silent or drops us — surface any handshake failure
+        // as an auth error so the UI says "Wrong local key" instead of a
+        // generic offline (Phase 4).
+        await _closeSocketSafe();
+        throw TinyTuyaException('Session key negotiation failed: $e');
+      }
       if (!ok) {
         await _closeSocketSafe();
         throw TinyTuyaException('Session key negotiation failed');
@@ -1124,13 +1190,23 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
         );
       }
       var retcodeLen = 0;
+      int? retcode;
       if (data[16] != 0x7B) {
         retcodeLen = 4;
+        if (data.length >= 20) {
+          retcode =
+              ByteData.sublistView(data, 16, 20).getUint32(0, Endian.big);
+        }
       }
       final start = 16 + retcodeLen;
       final end = 16 + payloadLen - endFmtSize;
       final plain = end > start ? data.sublist(start, end) : Uint8List(0);
-      return _TuyaFrame(cmd: cmd, payload: plain, seqno: seqno);
+      return _TuyaFrame(
+        cmd: cmd,
+        payload: plain,
+        seqno: seqno,
+        retcode: retcode,
+      );
     }
   }
 
@@ -1295,10 +1371,15 @@ class _TuyaFrame {
   final int seqno;
   final Uint8List payload;
 
+  /// Device retcode parsed from 55AA frames (null for 6699 frames and when
+  /// the payload starts directly with '{').
+  final int? retcode;
+
   const _TuyaFrame({
     required this.cmd,
     required this.payload,
     this.seqno = 0,
+    this.retcode,
   });
 }
 

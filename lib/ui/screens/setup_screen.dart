@@ -13,6 +13,10 @@ class SetupScreen extends StatefulWidget {
   final Future<void> Function()? onClearConfig;
   final VoidCallback? onCancel;
 
+  /// Optional Diagnostics card (Phase 4), shown when editing an existing
+  /// config. Built by the parent so the screen stays controller-agnostic.
+  final Widget? diagnostics;
+
   const SetupScreen({
     super.key,
     this.initialConfig,
@@ -21,6 +25,7 @@ class SetupScreen extends StatefulWidget {
     this.onScanIp,
     this.onClearConfig,
     this.onCancel,
+    this.diagnostics,
   });
 
   @override
@@ -530,6 +535,10 @@ class _SetupScreenState extends State<SetupScreen> {
                         ],
                       ),
                     ),
+                    if (widget.diagnostics != null) ...[
+                      const SizedBox(height: 12),
+                      widget.diagnostics!,
+                    ],
                     if (_scanFeedback != null) ...[
                       const SizedBox(height: 12),
                       Container(
