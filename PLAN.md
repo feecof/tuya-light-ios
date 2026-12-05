@@ -90,61 +90,66 @@ Target: small diffs, existing tests still pass, add a regression test per fix.
 
 ## Phase 2 — Hardcoded identity & discovery correctness
 
-- [ ] **Bug #1 — author's device defaults leak into new-user setups**
+> **Status: DONE** on branch `fix/review-pass` — `flutter analyze` clean,
+> `flutter test` green. Protocol fixes (#2/#3/#4) are regression-tested through
+> the Phase 3 fake-device harness.
+
+- [x] **Bug #1 — author's device defaults leak into new-user setups**
   `lib/models/light_device_config.dart`:
-  - [ ] Change `defaultDeviceId` / `defaultIp` to `''` (or remove defaults from
-        `fromJson`/`parseImportInput` fallbacks; surface a validation error in
-        SetupScreen when id/key missing instead).
-  - [ ] Raw-local-key paste path: require the user to also provide a device ID
-        (or generate a placeholder id and disable UDP discovery matching for it —
-        TCP sweep + local_key verification still works).
-  - [ ] `_udpScanMatchingIps`: skip gwId filter (or accept any Tuya device and let
-        `_verifyCandidateIp` be the authority) when `config.deviceId` is empty or
-        suspiciously the legacy default.
-  - [ ] `test_light.py`: remove hardcoded `d7c4b8ba96d5622f0d1t1x`; take id from
-        CLI arg / first device.
-  - [ ] Update `light_controller_test.dart` / `tuya_config_parser_test.dart`
-        expectations that assume the default id survives parsing.
+  - [x] `defaultDeviceId` / `defaultIp` now `''`; `fromJson` no longer injects
+        defaults. Legacy id kept as `legacyPlaceholderDeviceId` const +
+        `hasTrustedDeviceId` getter for discovery gating.
+  - [x] Raw-local-key paste path: SetupScreen keeps the placeholder id but
+        `hasTrustedDeviceId` disables UDP gwId matching for it (TCP sweep +
+        local_key verification still works).
+  - [x] `_udpScanMatchingIps`: skips gwId filter when `!hasTrustedDeviceId`.
+  - [x] `test_light.py`: no hardcoded id; CLI arg → first device with a key →
+        first entry; also dropped the hardcoded fallback IP.
+  - [x] `tuya_config_parser_test.dart` updated ("parsed JSON device fields
+        survive the save" + `hasTrustedDeviceId` cases); `light_controller_test.dart`
+        and `widget_test.dart` still reference the legacy id only as explicit
+        fixtures (intentional, not defaults).
 
-- [ ] **Bug #2 — correlate responses to requests (seqno/cmd)**
-  `lib/services/tuya_protocol_client.dart`:
-  - [ ] `_encodePacket`: return/expose the seqno it assigned (currently
-        `_seqno++` inline).
-  - [ ] `_readFrame`: surface `seqno` in `_TuyaFrame`.
-  - [ ] `_sendAndDecodeWithRetry`: after receiving a frame, if `seqno` doesn't
-        match the request (55AA: offset 4; 6699: offset 6) or cmd is unexpected,
-        drain and read the next frame (bounded loop, e.g. 3 frames) instead of
-        decoding the stale one. Keep tolerant fallback for devices that don't echo
-        seqno (log/ignore mismatch after N frames).
-  - Test with a fake frame stream (needs Phase 3 harness — coordinate order).
+- [x] **Bug #2 — correlate responses to requests (seqno/cmd)**
+  - [x] `_encodePacket` captures the assigned seqno; `_sendAndDecodeWithRetry`
+        passes it to `_readResponseFrame(sentSeq, …)`.
+  - [x] `_readFrame` surfaces `seqno` in `_TuyaFrame`.
+  - [x] Mismatched-`seqno` frames are drained and the next frame read
+        (bounded); tolerant fallback kept for devices that don't echo seqno.
+  - [x] Tested via fake harness (`staleFramesBeforeResponse`) — stale frame
+        injected before every response, command still succeeds, all 3 versions.
 
-- [ ] **Bug #3 — verify frame integrity**
-  - [ ] 55AA: verify CRC32 (`_crc32` already exists) or HMAC per version
-        (matches Python `unpack_message` `crc_good` behavior); on mismatch, drop
-        frame and read next.
-  - [ ] 55AA/6699: verify suffix bytes `00 00 AA 55` / `00 00 99 66`.
-  - [ ] GCM tag failure already throws — route it to "drop + next frame" rather
-        than erroring the whole command where safe.
+- [x] **Bug #3 — verify frame integrity**
+  - [x] 55AA: CRC32 (≤3.3) / HMAC-SHA256 (3.4) verified per version; mismatch →
+        `FrameIntegrityError` → drop and read next.
+  - [x] Suffix bytes `00 00 AA 55` / `00 00 99 66` verified.
+  - [x] GCM tag failure routed to drop-and-read-next (`FrameIntegrityError`).
+  - [x] Tested via fake harness (`corruptFramesBeforeResponse`).
 
-- [ ] **Bug #4 — random GCM IVs for v3.5 messages**
-  `_encodePacket` v3.5 branch: generate 12-byte IV via `math.Random.secure()`,
-  pass `iv:` to `AESCipher.encrypt` (tinytuya prepends nonce to output, so the
-  wire format is unchanged; receivers read IV from the frame).
-  Test: two consecutive encodes produce different IV bytes; decode round-trips.
+- [x] **Bug #4 — random GCM IVs for v3.5 messages**
+  - [x] 12-byte IV via `math.Random.secure()` per message in the v3.5 branch.
+  - [x] Tested: fake records inbound IVs; consecutive frames differ, all decode.
 
 ## Phase 3 — Protocol test harness (unlocks deeper protocol testing)
 
-- [ ] Build `test/fake_tuya_device.dart`: in-process TCP server on an ephemeral
-      port speaking 55AA (3.1/3.3 CRC) and 6699 (3.5 GCM), with a fixed DP map and
-      a configurable local key. Reuse `LiveTuyaBulbClient` codec pieces or a
-      minimal independent implementation (independent is better for testing).
-- [ ] Golden-vector tests: capture real frame hex from Python tinytuya against a
-      device (or hand-construct per spec) and assert `_encodePacket` output bytes
-      + `_decodePayload` results.
-- [ ] End-to-end tests via `LiveTuyaBulbClient` against the fake:
-      queryStatus / setPower / setWhite / setColor / session negotiation (3.5) /
-      stale-frame rejection (Phase 2 #2) / integrity drop (Phase 2 #3).
-- [ ] Unit tests for `_crc32`, `_findPattern`, `_hmacSha256` (pure statics).
+> **Status: DONE** — 24 harness/e2e tests + 3 statics tests added; suite 67/67.
+
+- [x] `test/fake_tuya_device.dart`: independent in-process TCP server (ephemeral
+      port) speaking 55AA (3.3 CRC32 / 3.4 ECB+HMAC) and 6699 (3.5 GCM), incl.
+      v3.4/3.5 session-key negotiation, configurable local key/version, fixed
+      Type-B DP map, and test hooks (stale/corrupt frame injection, IV capture).
+      Deliberately independent of `LiveTuyaBulbClient`'s codec.
+- [x] Golden-vector tests: `test/tuya_protocol_statics_test.dart` (CRC32
+      "123456789" → 0xCBF43926, `findPattern`, HMAC-SHA256 RFC 4231 case 2) +
+      wire-format sanity checks (prefix/suffix layout, cmd constants) in the
+      harness suite. Frame-level encode/decode coverage comes from the e2e
+      tests below rather than captured real-device hex.
+- [x] End-to-end tests via `LiveTuyaBulbClient` against the fake:
+      queryStatus / setPower / setWhite / setColor / connection reuse (3.3, 3.4,
+      3.5), session negotiation incl. wrong-key rejection (3.5), stale-frame
+      rejection (Bug #2), integrity drop (Bug #3), random IVs (Bug #4).
+- [x] Unit tests for `crc32`, `findPattern`, `hmacSha256` (public statics on
+      `LiveTuyaBulbClient`; golden vectors incl. CRC32 check value and RFC 4231).
 
 ## Phase 4 — UX / resilience polish
 
