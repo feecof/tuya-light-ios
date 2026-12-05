@@ -72,6 +72,18 @@ class FakeTuyaDevice {
   /// DPS maps received via control commands, in order.
   final List<Map<String, dynamic>> inboundControlDps = [];
 
+  /// Phase 4.1 hooks — misbehaving real-world devices:
+  /// `blackholeNegotiation`: never answer the session-key handshake (models a
+  /// slow/asleep bulb with a CORRECT key → must classify as unreachable).
+  bool blackholeNegotiation = false;
+  /// `closeOnNegotiation`: gracefully close the connection when the handshake
+  /// starts (models a device rejecting a wrong key with a FIN → auth failure,
+  /// surfaced fast).
+  bool closeOnNegotiation = false;
+  /// `wrongSeqnoOffset`: when non-zero, query/control responses carry this
+  /// added to the expected seqno (models firmware that never echoes it).
+  int wrongSeqnoOffset = 0;
+
   ServerSocket? _server;
   final List<_FakeConn> _conns = [];
   final Random _rng = Random.secure();
@@ -297,6 +309,11 @@ class _FakeConn {
   }
 
   Future<void> _onNegotiateStart(int seq, Uint8List plain) async {
+    if (device.blackholeNegotiation) return; // never answer the handshake
+    if (device.closeOnNegotiation) {
+      await socket.close(); // FIN: client should fail fast as auth rejection
+      return;
+    }
     if (plain.length < 16) throw const FormatException('short nonce');
     _localNonce = plain.sublist(0, 16);
     _remoteNonce = device.randomBytes(16);
@@ -387,11 +404,12 @@ class _FakeConn {
 
   Future<void> _respondQuery(int seq) async {
     await _injectJunk(seq);
+    final respSeq = seq + device.wrongSeqnoOffset;
     final json = jsonEncode({'dps': device.dps});
     final body = utf8.encode(json);
     if (device.version >= 3.5) {
       await _send6699(
-        seq,
+        respSeq,
         kDpQuery,
         Uint8List.fromList([0, 0, 0, 0, ...body]),
       );
@@ -403,16 +421,17 @@ class _FakeConn {
         useBase64: false,
         usePad: true,
       ) as Uint8List;
-      await _send55aa(seq, kDpQuery, Uint8List.fromList([0, 0, 0, 0, ...enc]));
+      await _send55aa(respSeq, kDpQuery, Uint8List.fromList([0, 0, 0, 0, ...enc]));
     }
   }
 
   Future<void> _respondAck(int seq, int cmd) async {
     await _injectJunk(seq);
+    final respSeq = seq + device.wrongSeqnoOffset;
     if (device.version >= 3.5) {
-      await _send6699(seq, cmd, Uint8List(0));
+      await _send6699(respSeq, cmd, Uint8List(0));
     } else {
-      await _send55aa(seq, cmd, Uint8List(0));
+      await _send55aa(respSeq, cmd, Uint8List(0));
     }
   }
 

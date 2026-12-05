@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:crypto/crypto.dart' as crypto;
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:tinytuya/tinytuya.dart';
 import '../models/light_device_config.dart';
 
@@ -116,6 +117,10 @@ class LiveTuyaBulbClient implements TuyaBulbClient, TuyaClientDiagnostics {
   final List<int> _rxBuffer = [];
   final List<Completer<void>> _rxWaiters = [];
 
+  /// Set when the peer closed the current socket; lets [_recvExact] fail fast
+  /// instead of playing retry games against a dead stream.
+  bool _peerClosed = false;
+
   Completer<void>? _mutex;
   Timer? _idleCloseTimer;
   Future<String?>? _inFlightDiscovery;
@@ -145,6 +150,13 @@ class LiveTuyaBulbClient implements TuyaBulbClient, TuyaClientDiagnostics {
   /// TCP port to connect to (Tuya LAN default 6668). Overridable for tests
   /// that run a fake device on an ephemeral loopback port.
   final int port;
+
+  /// Per-frame wait window used while draining stale/corrupt frames that
+  /// arrive ahead of the real response (Bug #2/#3). Kept short for snappy
+  /// real-hardware behaviour; tests running under parallel load can widen it
+  /// to avoid CPU-starvation flakes.
+  @visibleForTesting
+  Duration staleDrainWindow = const Duration(milliseconds: 220);
 
   LiveTuyaBulbClient({
     required LightDeviceConfig config,
@@ -742,11 +754,11 @@ class LiveTuyaBulbClient implements TuyaBulbClient, TuyaClientDiagnostics {
     } catch (err) {
       await _closeSocketSafe();
       // Phase 4: remember *why* the exchange failed so the UI can tell
-      // "wrong local key" apart from "device unreachable". tinytuya throws
-      // TinyTuyaException for bad key length / failed session-key negotiation;
-      // everything else (SocketException, timeouts, decode errors) means the
-      // device simply did not answer.
-      _lastFailure = err is TinyTuyaException
+      // "wrong local key" apart from "device unreachable". Only dedicated
+      // TuyaAuthExceptions (device actively rejected our credentials) count as
+      // auth failures — tinytuya's DecodeError *extends* TinyTuyaException, so
+      // keying off that family would mislabel ordinary timeouts as wrong-key.
+      _lastFailure = err is TuyaAuthException
           ? TuyaFailureKind.authFailed
           : TuyaFailureKind.unreachable;
       // Only retry once when an existing persistent socket dropped mid-flight;
@@ -775,11 +787,16 @@ class LiveTuyaBulbClient implements TuyaBulbClient, TuyaClientDiagnostics {
       _TuyaFrame frame;
       try {
         frame = await _readFrame(
-          readTimeout: i == 0 ? null : const Duration(milliseconds: 220),
+          readTimeout: i == 0 ? null : staleDrainWindow,
         );
       } on FrameIntegrityError {
         // Corrupt frame: drop it and wait for the next one (Bug #3).
         continue;
+      } catch (_) {
+        // Timeout/decode hiccup mid-drain — e.g. a firmware that never echoes
+        // our seqno and sent a single status frame. Fall through to the
+        // tolerant fallback below instead of failing the whole exchange.
+        break;
       }
 
       // Devices that don't echo seqno report 0 — accept those.
@@ -815,7 +832,7 @@ class LiveTuyaBulbClient implements TuyaBulbClient, TuyaClientDiagnostics {
   Future<void> _ensureConnected() async {
     if (_socket != null) return;
     if (_config.version > 3.1 && _config.localKey.length < 16) {
-      throw TinyTuyaException('Invalid local key length');
+      throw TuyaAuthException('Invalid local key length');
     }
 
     _sessionKey = _config.localKey;
@@ -827,8 +844,10 @@ class LiveTuyaBulbClient implements TuyaBulbClient, TuyaClientDiagnostics {
       timeout: connectionTimeout,
     );
     _socket!.setOption(SocketOption.tcpNoDelay, true);
+    _peerClosed = false;
 
-    _subscription = _socket!.listen(
+    final sock = _socket!;
+    _subscription = sock.listen(
       (data) {
         _rxBuffer.addAll(data);
         _wakeWaiters();
@@ -839,7 +858,12 @@ class LiveTuyaBulbClient implements TuyaBulbClient, TuyaClientDiagnostics {
           if (!w.isCompleted) w.completeError(err);
         }
       },
-      onDone: _wakeWaiters,
+      onDone: () {
+        // Ignore a stale close from a socket we already replaced.
+        if (!identical(_socket, sock)) return;
+        _peerClosed = true;
+        _wakeWaiters();
+      },
       cancelOnError: false,
     );
 
@@ -848,20 +872,31 @@ class LiveTuyaBulbClient implements TuyaBulbClient, TuyaClientDiagnostics {
       try {
         ok = await _negotiateSessionKey();
       } catch (e) {
-        // TCP connected but the encrypted handshake never completed. With a
-        // wrong local key the device cannot decrypt our negotiation request
-        // and either stays silent or drops us — surface any handshake failure
-        // as an auth error so the UI says "Wrong local key" instead of a
-        // generic offline (Phase 4).
         await _closeSocketSafe();
-        throw TinyTuyaException('Session key negotiation failed: $e');
+        if (_isPeerRejection(e)) {
+          // Device actively dropped us mid-handshake → wrong local key.
+          throw TuyaAuthException('Session key negotiation failed: $e');
+        }
+        // Silent/slow device (power-save Wi-Fi, flaky LAN): keep the original
+        // error so it classifies as unreachable — never a false "Wrong local
+        // key" for a correct key (Phase 4.1 hotfix).
+        rethrow;
       }
       if (!ok) {
         await _closeSocketSafe();
-        throw TinyTuyaException('Session key negotiation failed');
+        throw TuyaAuthException('Session key negotiation failed');
       }
       _sessionNegotiated = true;
     }
+  }
+
+  /// A peer reset/close during the handshake means the device rejected our
+  /// credentials. A silent timeout does not — it may just be a slow, asleep
+  /// bulb that still has the correct key.
+  static bool _isPeerRejection(Object e) {
+    if (e is SocketException) return true;
+    return e is DecodeError &&
+        e.message.contains('Connection closed by device');
   }
 
   void _wakeWaiters() {
@@ -1272,6 +1307,9 @@ class LiveTuyaBulbClient implements TuyaBulbClient, TuyaClientDiagnostics {
     final effectiveTimeout = timeout ?? connectionTimeout;
     while (result.length < length) {
       if (_rxBuffer.isEmpty) {
+        if (_peerClosed) {
+          throw DecodeError('Connection closed by device');
+        }
         final waiter = Completer<void>();
         _rxWaiters.add(waiter);
         try {
@@ -1288,6 +1326,9 @@ class LiveTuyaBulbClient implements TuyaBulbClient, TuyaClientDiagnostics {
           rethrow;
         }
         if (_rxBuffer.isEmpty) {
+          if (_peerClosed) {
+            throw DecodeError('Connection closed by device');
+          }
           tries--;
           if (tries == 0) {
             throw DecodeError('Connection closed by device');
@@ -1391,4 +1432,18 @@ class FrameIntegrityError implements Exception {
   const FrameIntegrityError(this.reason);
   @override
   String toString() => 'FrameIntegrityError: $reason';
+}
+
+/// Raised when the device actively rejects our credentials (bad local key,
+/// handshake drop).
+///
+/// Deliberately *not* a tinytuya `TinyTuyaException` subclass: tinytuya's
+/// `DecodeError` also extends `TinyTuyaException`, so failure classification
+/// keys off this dedicated type — otherwise ordinary timeouts would be
+/// mislabelled as "wrong local key" (Phase 4.1 hotfix).
+class TuyaAuthException implements Exception {
+  final String message;
+  TuyaAuthException(this.message);
+  @override
+  String toString() => 'TuyaAuthException: $message';
 }

@@ -29,6 +29,9 @@ void main() {
       port: fake.port,
       connectionTimeout: const Duration(seconds: 2),
     );
+    // Widen the stale-drain window: the junk-injection tests depend on
+    // mid-drain reads, which can otherwise expire under parallel suite load.
+    client.staleDrainWindow = const Duration(milliseconds: 800);
     return (fake, client);
   }
 
@@ -182,6 +185,77 @@ void main() {
       // The fake's 55AA responses carry a plaintext retcode prefix of 0.
       expect(client.lastRetcode, 0);
       expect(client.lastFailure, isNull);
+    });
+  });
+
+  group('Phase 4.1: real-device session stability', () {
+    test('a silent device during negotiation is unreachable, not an auth failure',
+        () async {
+      // Regression: tinytuya's DecodeError *extends* TinyTuyaException, so the
+      // first auth-classification rule mislabelled plain negotiation timeouts
+      // as "wrong local key". A correct-key but slow/asleep bulb must read as
+      // unreachable.
+      final fake = FakeTuyaDevice(localKey: localKey, version: 3.5)
+        ..blackholeNegotiation = true;
+      await fake.start();
+      addTearDown(fake.stop);
+
+      final client = LiveTuyaBulbClient(
+        config: LightDeviceConfig(
+          ip: '127.0.0.1',
+          localKey: localKey,
+          version: 3.5,
+          deviceId: 'fake-bulb-device',
+        ),
+        port: fake.port,
+        connectionTimeout: const Duration(seconds: 1),
+      );
+      addTearDown(client.dispose);
+
+      expect(await client.queryStatus(), isNull);
+      expect(client.lastFailure, TuyaFailureKind.unreachable);
+    });
+
+    test('a device that drops the handshake fails fast as an auth error',
+        () async {
+      final fake = FakeTuyaDevice(localKey: localKey, version: 3.4)
+        ..closeOnNegotiation = true;
+      await fake.start();
+      addTearDown(fake.stop);
+
+      final client = LiveTuyaBulbClient(
+        config: LightDeviceConfig(
+          ip: '127.0.0.1',
+          localKey: localKey,
+          version: 3.4,
+          deviceId: 'fake-bulb-device',
+        ),
+        port: fake.port,
+        connectionTimeout: const Duration(seconds: 2),
+      );
+      addTearDown(client.dispose);
+
+      final sw = Stopwatch()..start();
+      expect(await client.queryStatus(), isNull);
+      sw.stop();
+      expect(client.lastFailure, TuyaFailureKind.authFailed);
+      expect(sw.elapsedMilliseconds, lessThan(1500));
+    });
+
+    test('firmware that never echoes our seqno still returns its status frame',
+        () async {
+      // Regression: the drain loop used to leak the mid-drain timeout instead
+      // of falling back to the single (seqno-mismatched) frame it had seen.
+      final (fake, client) = await boot(version: 3.3);
+      fake.wrongSeqnoOffset = 0x1000;
+      addTearDown(() async {
+        await client.dispose();
+        await fake.stop();
+      });
+
+      final snap = await client.queryStatus();
+      expect(snap, isNotNull);
+      expect(snap!.isOn, isTrue);
     });
   });
 

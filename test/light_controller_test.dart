@@ -273,6 +273,45 @@ void main() {
       controller.dispose();
     });
 
+    test('quiet background misses do not flap a connected session', () async {
+      final store = _InMemoryStore(storedConfig: testConfig);
+      late _FakeTuyaClient fake;
+      final controller = LightController(
+        store: store,
+        clientFactory: (cfg) => fake = _FakeTuyaClient(cfg)
+          ..nextStatus = const BulbDpsSnapshot(
+            isOn: true,
+            mode: 'white',
+            brightnessPercent: 100,
+            cctPercent: 0,
+          ),
+      );
+      addTearDown(controller.dispose);
+
+      await controller.initialize();
+      expect(controller.state.connectionStatus, ConnectionStatus.connected);
+
+      // Phase 4.1: transient background misses are tolerated — a single failed
+      // quiet refresh must not flip a working session to offline.
+      fake.nextStatus = null;
+      await controller.refreshStatus(allowDiscoveryFallback: false, quiet: true);
+      await controller.refreshStatus(allowDiscoveryFallback: false, quiet: true);
+      expect(controller.state.connectionStatus, ConnectionStatus.connected);
+
+      // Sustained misses (third consecutive) demote.
+      await controller.refreshStatus(allowDiscoveryFallback: false, quiet: true);
+      expect(controller.state.connectionStatus, ConnectionStatus.offline);
+
+      // A success resets the counter: two more misses stay connected.
+      fake.nextStatus = const BulbDpsSnapshot(isOn: true, mode: 'white');
+      await controller.refreshStatus(allowDiscoveryFallback: false, quiet: true);
+      expect(controller.state.connectionStatus, ConnectionStatus.connected);
+      fake.nextStatus = null;
+      await controller.refreshStatus(allowDiscoveryFallback: false, quiet: true);
+      await controller.refreshStatus(allowDiscoveryFallback: false, quiet: true);
+      expect(controller.state.connectionStatus, ConnectionStatus.connected);
+    });
+
     test('falls back to UDP discovery when saved IP times out', () async {
       final store = _InMemoryStore(storedConfig: testConfig);
       late _FakeTuyaClient fake;

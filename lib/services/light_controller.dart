@@ -25,6 +25,13 @@ class LightController extends ChangeNotifier {
   DateTime? _lastAutoScanFailedAt;
   Future<String?>? _inFlightDiscovery;
 
+  /// Consecutive *quiet* background refresh misses while already connected.
+  /// Tolerated up to [_quietFailureTolerance] before demoting to offline, so a
+  /// transient cold-socket/power-save miss can't flap the UI (Phase 4.1
+  /// hotfix). Reset on any successful exchange or config change.
+  int _consecutiveQuietFailures = 0;
+  static const int _quietFailureTolerance = 3;
+
   LightController({
     SecureConfigStore? store,
     TuyaBulbClient Function(LightDeviceConfig config)? clientFactory,
@@ -85,6 +92,7 @@ class LightController extends ChangeNotifier {
   }) async {
     _configGeneration++;
     _lastAutoScanFailedAt = null;
+    _consecutiveQuietFailures = 0;
     // A pending debounced send targets the old device; drop it so we never
     // fire a command at the previous config mid-switch.
     _cancelPendingDebouncedSend();
@@ -197,6 +205,16 @@ class LightController extends ChangeNotifier {
     if (snapshot != null) {
       _reconcileSnapshot(snapshot);
     } else {
+      if (quiet &&
+          _state.connectionStatus == ConnectionStatus.connected &&
+          ++_consecutiveQuietFailures < _quietFailureTolerance) {
+        // Transient background miss (cold socket, bulb in power-save, device
+        // just resumed…): stay connected — the bulb still answers control
+        // commands — instead of flapping the UI to offline and back. Demote
+        // only after sustained misses (~3 consecutive ticks).
+        return;
+      }
+      _consecutiveQuietFailures = 0;
       _state = _state.copyWith(
         connectionStatus: ConnectionStatus.offline,
         statusMessage: lastFailureIsAuthKey
@@ -232,6 +250,7 @@ class LightController extends ChangeNotifier {
   }
 
   void _reconcileSnapshot(BulbDpsSnapshot snap) {
+    _consecutiveQuietFailures = 0;
     final nextMode = snap.mode == 'colour' ? LightMode.colour : LightMode.white;
     Color nextBaseColor = _state.baseColor;
     if (snap.rgb != null && snap.rgb!.length == 3) {
@@ -540,6 +559,7 @@ class LightController extends ChangeNotifier {
     if (_disposed || gen != _configGeneration) return;
     if (ok) {
       _lastAutoScanFailedAt = null;
+      _consecutiveQuietFailures = 0;
       if (_state.connectionStatus != ConnectionStatus.connected) {
         _state = _state.copyWith(
           connectionStatus: ConnectionStatus.connected,
@@ -590,6 +610,7 @@ class LightController extends ChangeNotifier {
     if (_disposed || gen != _configGeneration) return;
     if (ok) {
       _lastAutoScanFailedAt = null;
+      _consecutiveQuietFailures = 0;
       _state = _state.copyWith(
         connectionStatus: ConnectionStatus.connected,
         clearStatusMessage: true,

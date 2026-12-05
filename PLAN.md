@@ -170,10 +170,9 @@ Target: small diffs, existing tests still pass, add a regression test per fix.
 - [x] **Wrong-key vs unreachable**: new `TuyaFailureKind { unreachable,
       authFailed }` + `TuyaClientDiagnostics` interface (kept off the core
       `TuyaBulbClient` so test doubles opt in). `LiveTuyaBulbClient` classifies
-      every failed exchange (TinyTuyaException → auth; socket/timeout/decode →
-      unreachable) and clears it on success; `_ensureConnected` now converts any
-      post-TCP handshake failure into `TinyTuyaException` (with a wrong key the
-      device can't decrypt the negotiation request and stays silent). Controller
+      every failed exchange and clears it on success (classification refined in
+      Phase 4.1 below); with a wrong key the device can't decrypt the
+      negotiation request and drops or ignores us. Controller
       shows "Wrong local key for <ip> — check Setup" / "Wrong local key · Open
       Setup" instead of generic offline; tray tooltip says "Wrong local key".
 - [x] **Diagnostics panel** (settings): new `lib/ui/widgets/diagnostics_panel.dart`
@@ -189,6 +188,39 @@ Target: small diffs, existing tests still pass, add a regression test per fix.
       `applyDeviceConfig`.
 - [x] `SecureConfigStore`: platform-neutral `const FlutterSecureStorage()`
       (dead `AndroidOptions()` removed).
+
+### Phase 4.1 — real-device session stability (hotfix after first Windows build)
+
+> **Status: DONE** — 4 new tests; suite 78/78, `flutter analyze` clean.
+
+First real-bulb smoke test: the pill briefly said "connected" then flipped to
+"Offline · Retry", yet the light stayed fully controllable in both states.
+Root causes found & fixed:
+
+- **Timeout misclassification**: tinytuya's `DecodeError` *extends*
+  `TinyTuyaException`, so the Phase 4 `err is TinyTuyaException → authFailed`
+  rule mislabelled every negotiation/query timeout as "wrong local key".
+  Replaced with a dedicated `TuyaAuthException` (invalid key length, handshake
+  peer-drop, explicit negotiation rejection only); silent timeouts stay
+  `unreachable`.
+- **Flapping on transient misses**: every quiet refresh path (45 s tray tick,
+  app/system resume, tray `showWindow`, offline-backoff retry) demoted
+  connected→offline on a single failed query. Now tolerates up to
+  `_quietFailureTolerance = 3` consecutive quiet misses before demoting; any
+  successful exchange or config change resets the counter. Non-quiet refreshes
+  still demote immediately.
+- **Drain-loop leak**: `_readResponseFrame` leaked mid-drain timeouts, so
+  firmware that never echoes our seqno failed whole exchanges despite the
+  "tolerant fallback". Now breaks out of the drain and returns the best frame
+  seen.
+- **Slow peer-close detection**: a device closing the connection mid-handshake
+  took up to ~2 s of retry games. A `_peerClosed` flag (socket-scoped `onDone`)
+  makes `_recvExact` fail fast with 'Connection closed by device', which
+  `_isPeerRejection` reliably classifies as auth rejection.
+- Regression tests: new fake-device hooks `blackholeNegotiation` (silent →
+  unreachable), `closeOnNegotiation` (FIN → fast authFailed),
+  `wrongSeqnoOffset` (query still succeeds); controller quiet-miss tolerance
+  test. Auto-IP relocation untouched (owner confirmed it works).
 
 ## Phase 5 — Feature additions (owner sign-off required; pick subset)
 
