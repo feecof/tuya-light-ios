@@ -102,10 +102,15 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
   final Duration connectionTimeout;
   final Duration idleSocketTtl;
 
+  /// TCP port to connect to (Tuya LAN default 6668). Overridable for tests
+  /// that run a fake device on an ephemeral loopback port.
+  final int port;
+
   LiveTuyaBulbClient({
     required LightDeviceConfig config,
     this.connectionTimeout = const Duration(seconds: 2),
     this.idleSocketTtl = const Duration(milliseconds: 2500),
+    this.port = tcpPort,
   }) {
     _config = config;
     _rebuildHelper();
@@ -454,10 +459,19 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
     _udpScanActive = true;
     try {
       final found = await deviceScan(scanTime: scanTime, verbose: false);
+      // Only filter by gwId when we have a real device ID; with a missing or
+      // legacy-placeholder ID, accept any responder and let _verifyCandidateIp
+      // (full local_key auth) be the authority.
+      final filterByGwId = _config.hasTrustedDeviceId;
       final matches = <String>[];
       for (final d in found) {
+        if (d.ip.isEmpty) continue;
+        if (!filterByGwId) {
+          matches.add(d.ip);
+          continue;
+        }
         final gwId = d.gwId ?? d.rawData['id']?.toString();
-        if (gwId == _config.deviceId && d.ip.isNotEmpty) {
+        if (gwId == _config.deviceId) {
           matches.add(d.ip);
         }
       }
@@ -657,21 +671,18 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
     final hadSocket = _socket != null;
     try {
       await _ensureConnected();
+      // _encodePacket assigns seq = _seqno++ internally; capture the value it
+      // will use so inbound frames can be correlated (Bug #2).
+      final sentSeq = _seqno;
       final packet = await _encodePacket(payload);
       _rxBuffer.clear();
       _socket!.add(packet);
       await _socket!.flush();
 
-      var frame = await _readFrame();
-      if (expectJsonPayload && frame.payload.isEmpty) {
-        try {
-          frame = await _readFrame(
-            readTimeout: const Duration(milliseconds: 220),
-          );
-        } catch (_) {
-          // Keep the initial empty frame if no follow-up status arrives.
-        }
-      }
+      final frame = await _readResponseFrame(
+        sentSeq,
+        expectJsonPayload: expectJsonPayload,
+      );
 
       if (frame.payload.isEmpty) {
         return {'success': true};
@@ -696,6 +707,56 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
     }
   }
 
+  /// Reads one response frame, tolerating stale (seqno-mismatch), corrupt
+  /// (CRC/HMAC/GCM failure), and unsolicited frames — dropping each and
+  /// reading the next, bounded. Tolerant fallback: if the device never echoes
+  /// a matching seqno, the first plausible frame is still returned.
+  Future<_TuyaFrame> _readResponseFrame(
+    int sentSeq, {
+    required bool expectJsonPayload,
+  }) async {
+    _TuyaFrame? best;
+    for (var i = 0; i < 4; i++) {
+      _TuyaFrame frame;
+      try {
+        frame = await _readFrame(
+          readTimeout: i == 0 ? null : const Duration(milliseconds: 220),
+        );
+      } on FrameIntegrityError {
+        // Corrupt frame: drop it and wait for the next one (Bug #3).
+        continue;
+      }
+
+      // Devices that don't echo seqno report 0 — accept those.
+      if (frame.seqno == 0 || frame.seqno == sentSeq) {
+        final matched = frame;
+        if (expectJsonPayload && matched.payload.isEmpty) {
+          // Some firmwares answer queries with an empty ack frame first, then
+          // the real payload — give it one short chance to arrive.
+          try {
+            final followUp = await _readFrame(
+              readTimeout: const Duration(milliseconds: 220),
+            );
+            if (followUp.seqno == 0 || followUp.seqno == sentSeq) {
+              return followUp;
+            }
+          } catch (_) {
+            // Keep the initial empty frame if no follow-up status arrives.
+          }
+        }
+        return matched;
+      }
+
+      // Stale/unsolicited frame: remember as last resort, keep draining.
+      best ??= frame;
+    }
+    final fallback = best;
+    if (fallback == null) {
+      throw DecodeError('No intact response frame received');
+    }
+    return fallback;
+  }
+
   Future<void> _ensureConnected() async {
     if (_socket != null) return;
     if (_config.version > 3.1 && _config.localKey.length < 16) {
@@ -707,7 +768,7 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
 
     _socket = await Socket.connect(
       _config.ip,
-      tcpPort,
+      port,
       timeout: connectionTimeout,
     );
     _socket!.setOption(SocketOption.tcpNoDelay, true);
@@ -806,11 +867,11 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
     if (payload.length < offset + 48) return false;
 
     _remoteNonce = payload.sublist(offset, offset + 16);
-    final expectedHmac = _hmacSha256(_config.localKey, _localNonce!);
+    final expectedHmac = hmacSha256(_config.localKey, _localNonce!);
     final receivedHmac = payload.sublist(offset + 16, offset + 48);
     if (!_bytesEqual(expectedHmac, receivedHmac)) return false;
 
-    final step3Hmac = _hmacSha256(_config.localKey, _remoteNonce!);
+    final step3Hmac = hmacSha256(_config.localKey, _remoteNonce!);
     final step3 = _OutboundPacket(cmd: sessKeyNegFinish, payload: step3Hmac);
     final encStep3 = await _encodePacket(step3);
     _socket!.add(encStep3);
@@ -891,11 +952,18 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
 
       final headerBytes = header.buffer.asUint8List();
       final aad = headerBytes.sublist(4);
+      // Random per-message GCM IV (Bug #4): tinytuya's default derives the IV
+      // from a timestamp, which can repeat; the receiver reads the IV from the
+      // frame prefix, so the wire format is unchanged.
+      final rng = math.Random.secure();
+      final iv =
+          Uint8List.fromList(List<int>.generate(12, (_) => rng.nextInt(256)));
       final encrypted = await cipher.encrypt(
         raw: payload,
         useBase64: false,
         usePad: false,
         useIv: true,
+        iv: iv,
         header: aad,
       ) as Uint8List;
 
@@ -920,7 +988,7 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
         final mac = crypto.Hmac(crypto.sha256, hmacKey).convert(body);
         out.add(mac.bytes);
       } else {
-        final crc = _crc32(body);
+        final crc = crc32(body);
         final crcBytes = ByteData(4)..setUint32(0, crc, Endian.big);
         out.add(crcBytes.buffer.asUint8List());
       }
@@ -934,8 +1002,8 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
     const minLen = 20;
     var data = await _recvExact(minLen, timeout: readTimeout);
 
-    var off55 = _findPattern(data, _prefix55aaBytes);
-    var off66 = _findPattern(data, _prefix6699Bytes);
+    var off55 = findPattern(data, _prefix55aaBytes);
+    var off66 = findPattern(data, _prefix6699Bytes);
 
     while (off55 != 0 && off66 != 0) {
       if (off55 < 0 && off66 < 0) {
@@ -950,21 +1018,24 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
           ...await _recvExact(minLen - (data.length - off), timeout: readTimeout),
         ]);
       }
-      off55 = _findPattern(data, _prefix55aaBytes);
-      off66 = _findPattern(data, _prefix6699Bytes);
+      off55 = findPattern(data, _prefix55aaBytes);
+      off66 = findPattern(data, _prefix6699Bytes);
     }
 
     final is6699 = off66 == 0;
     final headerBd = ByteData.sublistView(data);
     final int cmd;
+    final int seqno;
     final int payloadLen;
     final int totalLen;
 
     if (is6699) {
+      seqno = headerBd.getUint32(6, Endian.big);
       cmd = headerBd.getUint32(10, Endian.big);
       payloadLen = headerBd.getUint32(14, Endian.big);
       totalLen = payloadLen + 18 + 4;
     } else {
+      seqno = headerBd.getUint32(4, Endian.big);
       cmd = headerBd.getUint32(8, Endian.big);
       payloadLen = headerBd.getUint32(12, Endian.big);
       totalLen = payloadLen + 16;
@@ -983,7 +1054,14 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
     }
 
     if (is6699) {
+      // Suffix check (Bug #3): frame must end with 00 00 99 66.
+      if (!_startsWithAt(data, const [0x00, 0x00, 0x99, 0x66], totalLen - 4)) {
+        throw const FrameIntegrityError('bad 6699 suffix');
+      }
       final encPayload = data.sublist(18, totalLen - 4);
+      if (encPayload.length < 28) {
+        throw const FrameIntegrityError('6699 payload too short');
+      }
       final iv = encPayload.sublist(0, 12);
       final body = encPayload.sublist(12);
       final tag = body.sublist(body.length - 16);
@@ -991,25 +1069,60 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
       final aad = data.sublist(4, 18);
 
       final cipher = AESCipher(Uint8List.fromList(_sessionKey.codeUnits));
-      var plain = await cipher.decrypt(
-        enc: ciphertext,
-        useBase64: false,
-        decodeText: false,
-        useIv: true,
-        iv: iv,
-        header: aad,
-        tag: tag,
-      ) as Uint8List;
+      Uint8List plain;
+      try {
+        plain = await cipher.decrypt(
+          enc: ciphertext,
+          useBase64: false,
+          decodeText: false,
+          useIv: true,
+          iv: iv,
+          header: aad,
+          tag: tag,
+        ) as Uint8List;
+      } catch (_) {
+        // GCM tag mismatch: route to drop-and-read-next instead of failing
+        // the whole command (Bug #3).
+        throw const FrameIntegrityError('6699 GCM tag mismatch');
+      }
 
       if (plain.length > 4 && plain[0] != 0x7B && plain[4] == 0x7B) {
         plain = plain.sublist(4);
       }
-      return _TuyaFrame(cmd: cmd, payload: plain);
+      return _TuyaFrame(cmd: cmd, payload: plain, seqno: seqno);
     } else {
       final hmacKey = _config.version >= 3.4
           ? Uint8List.fromList(_sessionKey.codeUnits)
           : null;
       final endFmtSize = hmacKey != null ? 36 : 8;
+      if (payloadLen < endFmtSize) {
+        throw const FrameIntegrityError('55AA payload shorter than end format');
+      }
+      // Suffix check (Bug #3): frame must end with 00 00 AA 55.
+      if (!_startsWithAt(
+          data, const [0x00, 0x00, 0xAA, 0x55], totalLen - 4)) {
+        throw const FrameIntegrityError('bad 55AA suffix');
+      }
+      // CRC32 / HMAC verification over header+payload minus the end format
+      // (matches Python tinytuya `unpack_message` crc_good semantics).
+      final crcStart = 16 + payloadLen - endFmtSize;
+      final bodyBytes = data.sublist(0, crcStart);
+      final expected =
+          data.sublist(crcStart, crcStart + (hmacKey != null ? 32 : 4));
+      final Uint8List actual;
+      if (hmacKey != null) {
+        actual = hmacSha256(_sessionKey, bodyBytes);
+      } else {
+        actual = (ByteData(4)
+              ..setUint32(0, crc32(bodyBytes), Endian.big))
+            .buffer
+            .asUint8List();
+      }
+      if (!_bytesEqual(expected, actual)) {
+        throw FrameIntegrityError(
+          hmacKey != null ? '55AA HMAC mismatch' : '55AA CRC32 mismatch',
+        );
+      }
       var retcodeLen = 0;
       if (data[16] != 0x7B) {
         retcodeLen = 4;
@@ -1017,7 +1130,7 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
       final start = 16 + retcodeLen;
       final end = 16 + payloadLen - endFmtSize;
       final plain = end > start ? data.sublist(start, end) : Uint8List(0);
-      return _TuyaFrame(cmd: cmd, payload: plain);
+      return _TuyaFrame(cmd: cmd, payload: plain, seqno: seqno);
     }
   }
 
@@ -1116,7 +1229,8 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
     return Uint8List.fromList(result);
   }
 
-  static Uint8List _hmacSha256(String key, Uint8List data) {
+  /// HMAC-SHA256 used by the v3.4/v3.5 handshake and frame MACs.
+  static Uint8List hmacSha256(String key, Uint8List data) {
     final mac = crypto.Hmac(crypto.sha256, Uint8List.fromList(key.codeUnits))
         .convert(data);
     return Uint8List.fromList(mac.bytes);
@@ -1138,7 +1252,8 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
     return true;
   }
 
-  static int _findPattern(Uint8List data, List<int> pattern) {
+  /// First index of [pattern] in [data], or -1.
+  static int findPattern(Uint8List data, List<int> pattern) {
     for (var i = 0; i <= data.length - pattern.length; i++) {
       var ok = true;
       for (var j = 0; j < pattern.length; j++) {
@@ -1152,7 +1267,8 @@ class LiveTuyaBulbClient implements TuyaBulbClient {
     return -1;
   }
 
-  static int _crc32(Uint8List data) {
+  /// Standard CRC-32 (polynomial 0xEDB88320), as used by Tuya 55AA frames.
+  static int crc32(Uint8List data) {
     var crc = 0xFFFFFFFF;
     for (final byte in data) {
       crc ^= byte;
@@ -1176,7 +1292,22 @@ class _OutboundPacket {
 
 class _TuyaFrame {
   final int cmd;
+  final int seqno;
   final Uint8List payload;
 
-  const _TuyaFrame({required this.cmd, required this.payload});
+  const _TuyaFrame({
+    required this.cmd,
+    required this.payload,
+    this.seqno = 0,
+  });
+}
+
+/// Thrown when an inbound frame fails integrity checks (bad suffix, CRC32,
+/// HMAC, or GCM tag). Callers should drop the frame and read the next one
+/// rather than failing the whole command.
+class FrameIntegrityError implements Exception {
+  final String reason;
+  const FrameIntegrityError(this.reason);
+  @override
+  String toString() => 'FrameIntegrityError: $reason';
 }
