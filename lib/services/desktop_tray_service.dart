@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform, kIsWeb, visibleForTesting;
 import 'package:flutter/services.dart' show MethodChannel;
@@ -263,6 +264,19 @@ List<TrayMenuSpecItem> buildTrayMenuSpec(
         ),
       ],
     ),
+    if (controller.customScenes.isNotEmpty)
+      TrayMenuSpecItem.submenu(
+        label: 'My Scenes',
+        enabled: ready,
+        items: <TrayMenuSpecItem>[
+          for (final scene in controller.customScenes)
+            TrayMenuSpecItem.normal(
+              id: 'scene:${scene.id}',
+              label: '${scene.name} (${scene.subtitle})',
+              checked: ready && isOn && s.activePresetId == scene.statePresetId,
+            ),
+        ],
+      ),
     if (ready &&
         (s.connectionStatus == ConnectionStatus.offline ||
             s.connectionStatus == ConnectionStatus.disconnected)) ...[
@@ -355,6 +369,9 @@ class DesktopTrayService with WindowListener, TrayListener {
   String? _lastIconAsset;
   Timer? _backgroundSyncTimer;
   final OfflineRetryBackoff _offlineBackoff = OfflineRetryBackoff();
+  final List<RawDatagramSocket> _bootUdpSockets = [];
+  bool _startingBootListener = false;
+  DateTime? _lastBootBeaconRefreshAt;
 
   DesktopTrayService({required this.controller});
 
@@ -430,10 +447,87 @@ class DesktopTrayService with WindowListener, TrayListener {
   }
 
   void _onLightStateChanged() {
-    if (controller.state.connectionStatus == ConnectionStatus.connected) {
+    final status = controller.state.connectionStatus;
+    if (status == ConnectionStatus.connected) {
       _offlineBackoff.reset();
+      _stopBootBeaconListener();
+    } else if ((status == ConnectionStatus.offline ||
+            status == ConnectionStatus.disconnected) &&
+        controller.hasConfig &&
+        controller.defaultTurnOn.enabled) {
+      unawaited(_ensureBootBeaconListener());
+    } else if (!controller.hasConfig || !controller.defaultTurnOn.enabled) {
+      _stopBootBeaconListener();
     }
     unawaited(_refreshTrayMetadata());
+  }
+
+  /// Listens passively on Tuya's UDP broadcast ports (6666/6667) while the
+  /// bulb is offline so a physical wall-switch power-on triggers an immediate
+  /// refresh within ~1-3s instead of waiting for the next backoff tick.
+  Future<void> _ensureBootBeaconListener() async {
+    if (!isSupported ||
+        !_initialized ||
+        _isDisposing ||
+        _startingBootListener ||
+        _bootUdpSockets.isNotEmpty) {
+      return;
+    }
+    _startingBootListener = true;
+    try {
+      for (final port in const [6666, 6667]) {
+        if (_isDisposing ||
+            controller.state.connectionStatus == ConnectionStatus.connected) {
+          break;
+        }
+        try {
+          final sock = await RawDatagramSocket.bind(
+            InternetAddress.anyIPv4,
+            port,
+            reuseAddress: true,
+          );
+          sock.broadcastEnabled = true;
+          sock.listen(
+            (event) {
+              if (event != RawSocketEvent.read) return;
+              final dg = sock.receive();
+              if (dg == null || _isDisposing || !controller.hasConfig) return;
+              final now = DateTime.now();
+              final last = _lastBootBeaconRefreshAt;
+              if (last != null &&
+                  now.difference(last) < const Duration(seconds: 2)) {
+                return;
+              }
+              _lastBootBeaconRefreshAt = now;
+              // Release UDP ports immediately so discovery scan can use them.
+              _stopBootBeaconListener();
+              unawaited(
+                controller.refreshStatus(
+                  allowDiscoveryFallback: true,
+                  quiet: true,
+                ),
+              );
+            },
+            onError: (_) {},
+            cancelOnError: false,
+          );
+          _bootUdpSockets.add(sock);
+        } catch (_) {
+          // Port unavailable / firewall blocked: fall back silently to timer.
+        }
+      }
+    } finally {
+      _startingBootListener = false;
+    }
+  }
+
+  void _stopBootBeaconListener() {
+    for (final sock in _bootUdpSockets) {
+      try {
+        sock.close();
+      } catch (_) {}
+    }
+    _bootUdpSockets.clear();
   }
 
   /// One tick of the 45 s background sync timer. Extracted (and visible for
@@ -575,6 +669,16 @@ class DesktopTrayService with WindowListener, TrayListener {
       }
       return;
     }
+    if (id.startsWith('scene:')) {
+      final sceneId = id.substring('scene:'.length);
+      for (final scene in controller.customScenes) {
+        if (scene.id == sceneId) {
+          await controller.applyCustomScene(scene);
+          return;
+        }
+      }
+      return;
+    }
     switch (id) {
       case 'show_window':
         await showWindow();
@@ -639,6 +743,7 @@ class DesktopTrayService with WindowListener, TrayListener {
   Future<void> dispose() async {
     if (!_initialized) return;
     _isDisposing = true;
+    _stopBootBeaconListener();
     _backgroundSyncTimer?.cancel();
     _backgroundSyncTimer = null;
     _desktopChannel.setMethodCallHandler(null);

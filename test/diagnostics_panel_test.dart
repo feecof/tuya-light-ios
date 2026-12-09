@@ -1,5 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:tuya_light/models/custom_scene.dart';
+import 'package:tuya_light/models/default_turn_on_config.dart';
 import 'package:tuya_light/models/light_device_config.dart';
 import 'package:tuya_light/models/light_state.dart';
 import 'package:tuya_light/services/light_controller.dart';
@@ -30,6 +32,19 @@ class _MemStore extends SecureConfigStore {
 
   @override
   Future<void> saveCoolDaylightUnlocked(bool unlocked) async {}
+
+  @override
+  Future<DefaultTurnOnConfig> loadDefaultTurnOnConfig() async =>
+      const DefaultTurnOnConfig();
+
+  @override
+  Future<void> saveDefaultTurnOnConfig(DefaultTurnOnConfig config) async {}
+
+  @override
+  Future<List<CustomScene>> loadCustomScenes() async => const [];
+
+  @override
+  Future<void> saveCustomScenes(List<CustomScene> scenes) async {}
 }
 
 class _DiagFakeClient implements TuyaBulbClient, TuyaClientDiagnostics {
@@ -51,9 +66,19 @@ class _DiagFakeClient implements TuyaBulbClient, TuyaClientDiagnostics {
   @override
   Map<String, dynamic> dpMap = const {
     'switch': '20',
+    'mode': '21',
     'brightness': '22',
     'colourtemp': '23',
     'colour': '24',
+  };
+  @override
+  Map<String, dynamic>? lastRawDps = const {
+    '20': true,
+    '21': 'white',
+    '22': 700,
+    '23': 140,
+    '26': 0,
+    '34': 'AAA=',
   };
 
   _DiagFakeClient(this.config);
@@ -131,6 +156,10 @@ void main() {
     expect(find.text('B'), findsOneWidget); // detected bulb DP layout
     expect(find.textContaining('switch:20'), findsOneWidget);
     expect(find.textContaining('colour:24'), findsOneWidget);
+    expect(find.text('Raw DPS'), findsOneWidget);
+    expect(find.textContaining('26: 0'), findsOneWidget);
+    expect(find.text('Extra DPs'), findsOneWidget);
+    expect(find.text('26, 34'), findsOneWidget);
     // No scan has run yet → placeholder.
     expect(find.text('Last LAN scan'), findsOneWidget);
     expect(find.text('No devices answered the LAN scan'), findsNothing);

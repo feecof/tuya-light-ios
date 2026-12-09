@@ -1,8 +1,11 @@
 import 'dart:async';
 import 'package:material_ui/material_ui.dart';
+import '../models/custom_scene.dart';
+import '../models/default_turn_on_config.dart';
 import '../models/light_device_config.dart';
 import '../models/light_presets.dart';
 import '../models/light_state.dart';
+import 'ios_platform_bridge.dart';
 import 'secure_config_store.dart';
 import 'tuya_protocol_client.dart';
 
@@ -12,10 +15,13 @@ class LightController extends ChangeNotifier {
   final SecureConfigStore _store;
   final TuyaBulbClient Function(LightDeviceConfig config) _clientFactory;
   final Duration debounceDuration;
+  final DateTime Function() _now;
 
   LightDeviceConfig? _config;
   TuyaBulbClient? _client;
   LightState _state = const LightState();
+  DefaultTurnOnConfig _defaultTurnOn = const DefaultTurnOnConfig();
+  List<CustomScene> _customScenes = const [];
 
   Timer? _debounceTimer;
   Future<void> Function()? _pendingAction;
@@ -24,6 +30,12 @@ class LightController extends ChangeNotifier {
   int _refreshToken = 0;
   DateTime? _lastAutoScanFailedAt;
   Future<String?>? _inFlightDiscovery;
+
+  /// True once the bulb has been observed [ConnectionStatus.offline] in the
+  /// current session. Used to detect physical wall-switch power recovery
+  /// (`offline -> connected` with `isOn == true`) without overwriting an
+  /// already-on bulb at app startup.
+  bool _sawBulbOffline = false;
 
   /// Consecutive *quiet* background refresh misses while already connected.
   /// Tolerated up to [_quietFailureTolerance] before demoting to offline, so a
@@ -36,12 +48,16 @@ class LightController extends ChangeNotifier {
     SecureConfigStore? store,
     TuyaBulbClient Function(LightDeviceConfig config)? clientFactory,
     this.debounceDuration = const Duration(milliseconds: 110),
+    DateTime Function()? now,
   })  : _store = store ?? SecureConfigStore(),
         _clientFactory =
-            clientFactory ?? ((cfg) => LiveTuyaBulbClient(config: cfg));
+            clientFactory ?? ((cfg) => LiveTuyaBulbClient(config: cfg)),
+        _now = now ?? DateTime.now;
 
   LightState get state => _state;
   LightDeviceConfig? get config => _config;
+  DefaultTurnOnConfig get defaultTurnOn => _defaultTurnOn;
+  List<CustomScene> get customScenes => List.unmodifiable(_customScenes);
   bool get hasConfig => _config != null && _config!.localKey.isNotEmpty;
 
   /// Live protocol diagnostics (retcode, DP map, failure kind) when the active
@@ -61,8 +77,12 @@ class LightController extends ChangeNotifier {
   Future<void> initialize({bool waitForInitialConnect = true}) async {
     final saved = await _store.loadConfig();
     final coolUnlocked = await _store.loadCoolDaylightUnlocked();
+    _defaultTurnOn = await _store.loadDefaultTurnOnConfig();
+    _customScenes = List.unmodifiable(await _store.loadCustomScenes());
 
     _state = _state.copyWith(unlockCoolDaylight: coolUnlocked);
+    unawaited(IosPlatformBridge.syncCustomScenes(_customScenes));
+    unawaited(IosPlatformBridge.syncDeviceConfig(saved));
 
     if (saved == null) {
       _notify();
@@ -93,6 +113,7 @@ class LightController extends ChangeNotifier {
     _configGeneration++;
     _lastAutoScanFailedAt = null;
     _consecutiveQuietFailures = 0;
+    _sawBulbOffline = false;
     // A pending debounced send targets the old device; drop it so we never
     // fire a command at the previous config mid-switch.
     _cancelPendingDebouncedSend();
@@ -113,6 +134,7 @@ class LightController extends ChangeNotifier {
       clearLastScanResult: true,
     );
     _notify();
+    unawaited(IosPlatformBridge.syncDeviceConfig(newConfig));
 
     await refreshStatus(allowDiscoveryFallback: true, force: true);
   }
@@ -121,12 +143,14 @@ class LightController extends ChangeNotifier {
     _configGeneration++;
     _refreshToken++;
     _lastAutoScanFailedAt = null;
+    _sawBulbOffline = false;
     _debounceTimer?.cancel();
     _pendingAction = null;
     await _client?.dispose();
     _client = null;
     _config = null;
     await _store.clearConfig();
+    unawaited(IosPlatformBridge.syncDeviceConfig(null));
     _state = const LightState();
     _notify();
   }
@@ -194,6 +218,12 @@ class LightController extends ChangeNotifier {
           _config = updated;
           client.updateConfig(updated);
           await _store.saveConfig(updated);
+          unawaited(
+            IosPlatformBridge.syncDeviceConfig(
+              updated,
+              bulbType: _state.bulbType,
+            ),
+          );
           _state = _state.copyWith(activeIp: discoveredIp);
           _notify();
         }
@@ -203,7 +233,14 @@ class LightController extends ChangeNotifier {
 
     if (_disposed || gen != _configGeneration || token != _refreshToken) return;
     if (snapshot != null) {
+      final recoveredFromOffline = _sawBulbOffline;
+      _sawBulbOffline = false;
       _reconcileSnapshot(snapshot);
+      if (recoveredFromOffline &&
+          snapshot.isOn == true &&
+          _defaultTurnOn.isActiveAt(_now())) {
+        await applyDefaultTurnOn();
+      }
     } else {
       if (quiet &&
           _state.connectionStatus == ConnectionStatus.connected &&
@@ -215,6 +252,7 @@ class LightController extends ChangeNotifier {
         return;
       }
       _consecutiveQuietFailures = 0;
+      _sawBulbOffline = true;
       _state = _state.copyWith(
         connectionStatus: ConnectionStatus.offline,
         statusMessage: lastFailureIsAuthKey
@@ -277,7 +315,178 @@ class LightController extends ChangeNotifier {
       activeIp: _config?.ip ?? _state.activeIp,
       clearStatusMessage: true,
     );
+    if (snap.bulbType != null && _config != null) {
+      unawaited(
+        IosPlatformBridge.syncDeviceConfig(_config, bulbType: snap.bulbType),
+      );
+    }
     _notify();
+  }
+
+  /// Saves the default turn-on profile applied on physical wall-switch power recovery.
+  Future<void> updateDefaultTurnOn(DefaultTurnOnConfig next) async {
+    _defaultTurnOn = next;
+    await _store.saveDefaultTurnOnConfig(next);
+    _notify();
+  }
+
+  /// Applies [defaultTurnOn] immediately to the connected light.
+  Future<void> applyDefaultTurnOn() => _applyLightProfile(
+        mode: _defaultTurnOn.mode,
+        brightness: _defaultTurnOn.brightness,
+        cctPercent: _defaultTurnOn.cctPercent,
+        isCandleAssist: _defaultTurnOn.isCandleAssist,
+        color: _defaultTurnOn.color,
+        activePresetId: _defaultTurnOn.presetId,
+      );
+
+  /// Saves the current light state as a named [CustomScene].
+  Future<CustomScene> saveCurrentAsScene(String name) async {
+    final cleanName = name.trim();
+    if (cleanName.isEmpty) {
+      throw ArgumentError.value(name, 'name', 'Scene name cannot be empty');
+    }
+    final id = _uniqueSceneId(cleanName);
+    final scene = CustomScene.fromLightState(
+      id: id,
+      name: cleanName,
+      state: _state,
+    );
+    _customScenes = List.unmodifiable([..._customScenes, scene]);
+    _state = _state.copyWith(activePresetId: scene.statePresetId);
+    await _store.saveCustomScenes(_customScenes);
+    unawaited(IosPlatformBridge.syncCustomScenes(_customScenes));
+    _notify();
+    return scene;
+  }
+
+  /// Removes a saved [CustomScene] by [id].
+  Future<void> deleteCustomScene(String id) async {
+    final next = _customScenes.where((s) => s.id != id).toList(growable: false);
+    if (next.length == _customScenes.length) return;
+    _customScenes = List.unmodifiable(next);
+    if (_state.activePresetId == 'scene:$id') {
+      _state = _state.copyWith(clearActivePreset: true);
+    }
+    await _store.saveCustomScenes(_customScenes);
+    unawaited(IosPlatformBridge.syncCustomScenes(_customScenes));
+    _notify();
+  }
+
+  /// Powers on the light and applies a saved [CustomScene].
+  Future<void> applyCustomScene(CustomScene scene) => _applyLightProfile(
+        mode: scene.mode,
+        brightness: scene.brightness,
+        cctPercent: scene.cctPercent,
+        isCandleAssist: scene.isCandleAssist,
+        color: scene.color,
+        activePresetId: scene.statePresetId,
+      );
+
+  /// Executes an iOS Home Screen Quick Action identifier.
+  Future<void> handleQuickAction(String actionId) async {
+    if (!hasConfig) return;
+    if (actionId == 'toggle_power') {
+      await togglePower();
+      return;
+    }
+    if (actionId == 'warm_glow') {
+      await applyWhitePreset(LightPresets.whites[2]);
+      return;
+    }
+    if (actionId == 'candle_amber') {
+      await applyWhitePreset(LightPresets.whites[1]);
+      return;
+    }
+    if (actionId == 'nightlight') {
+      updateBrightness(15, isFinal: true);
+      return;
+    }
+    if (actionId.startsWith('scene:')) {
+      final sceneId = actionId.substring('scene:'.length);
+      for (final scene in _customScenes) {
+        if (scene.id == sceneId) {
+          await applyCustomScene(scene);
+          return;
+        }
+      }
+    }
+  }
+
+  String _uniqueSceneId(String name) {
+    final slug = name
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9]+'), '_')
+        .replaceAll(RegExp(r'^_+|_+$'), '');
+    final base = slug.isEmpty ? 'scene' : slug;
+    final existingIds = _customScenes.map((s) => s.id).toSet();
+    if (!existingIds.contains(base)) return base;
+    var suffix = 2;
+    while (existingIds.contains('${base}_$suffix')) {
+      suffix++;
+    }
+    return '${base}_$suffix';
+  }
+
+  Future<void> _applyLightProfile({
+    required LightMode mode,
+    required int brightness,
+    required int cctPercent,
+    required bool isCandleAssist,
+    required Color color,
+    String? activePresetId,
+  }) async {
+    _cancelPendingDebouncedSend();
+    final clampedBrightness = brightness.clamp(1, 100);
+    final clampedCct = cctPercent.clamp(0, 100);
+    if (isCandleAssist || mode == LightMode.colour) {
+      final base = HSVColor.fromColor(color).withValue(1.0).toColor();
+      _state = _state.copyWith(
+        isOn: true,
+        mode: mode,
+        isCandleAssist: isCandleAssist,
+        brightness: clampedBrightness,
+        baseColor: base,
+        activePresetId: activePresetId,
+        clearActivePreset: activePresetId == null,
+      );
+      _notify();
+
+      final scaled =
+          LightColorMath.scaleColorByBrightness(base, clampedBrightness);
+      await _dispatchWithAutoRecovery(
+        (client) => client.setColor(
+          r: (scaled.r * 255).round(),
+          g: (scaled.g * 255).round(),
+          b: (scaled.b * 255).round(),
+          ensureOn: true,
+        ),
+      );
+      return;
+    }
+
+    final shouldUnlock = clampedCct > LightPresets.defaultMaxWarmthPercent
+        ? true
+        : _state.unlockCoolDaylight;
+    _state = _state.copyWith(
+      isOn: true,
+      mode: LightMode.white,
+      isCandleAssist: false,
+      brightness: clampedBrightness,
+      cctPercent: clampedCct,
+      activePresetId: activePresetId,
+      clearActivePreset: activePresetId == null,
+      unlockCoolDaylight: shouldUnlock,
+    );
+    _notify();
+
+    await _dispatchWithAutoRecovery(
+      (client) => client.setWhite(
+        brightnessPercent: clampedBrightness,
+        cctPercent: clampedCct,
+        ensureOn: true,
+      ),
+    );
   }
 
   /// Instant optimistic master power toggle.
@@ -560,6 +769,7 @@ class LightController extends ChangeNotifier {
     if (ok) {
       _lastAutoScanFailedAt = null;
       _consecutiveQuietFailures = 0;
+      _sawBulbOffline = false;
       if (_state.connectionStatus != ConnectionStatus.connected) {
         _state = _state.copyWith(
           connectionStatus: ConnectionStatus.connected,
@@ -575,6 +785,7 @@ class LightController extends ChangeNotifier {
     final lastFail = _lastAutoScanFailedAt;
     if (lastFail != null &&
         DateTime.now().difference(lastFail) < const Duration(seconds: 5)) {
+      _sawBulbOffline = true;
       _state = _state.copyWith(
         connectionStatus: ConnectionStatus.offline,
         statusMessage: 'Offline · Tap to retry',
@@ -611,12 +822,14 @@ class LightController extends ChangeNotifier {
     if (ok) {
       _lastAutoScanFailedAt = null;
       _consecutiveQuietFailures = 0;
+      _sawBulbOffline = false;
       _state = _state.copyWith(
         connectionStatus: ConnectionStatus.connected,
         clearStatusMessage: true,
       );
     } else {
       _lastAutoScanFailedAt = DateTime.now();
+      _sawBulbOffline = true;
       _state = _state.copyWith(
         connectionStatus: ConnectionStatus.offline,
         statusMessage: lastFailureIsAuthKey

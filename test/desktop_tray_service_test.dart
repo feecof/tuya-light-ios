@@ -2,6 +2,8 @@ import 'package:flutter/foundation.dart'
     show TargetPlatform, debugDefaultTargetPlatformOverride;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tuya_light/models/custom_scene.dart';
+import 'package:tuya_light/models/default_turn_on_config.dart';
 import 'package:tuya_light/models/light_device_config.dart';
 import 'package:tuya_light/models/light_state.dart';
 import 'package:tuya_light/services/desktop_tray_service.dart';
@@ -12,6 +14,8 @@ import 'package:tuya_light/services/tuya_protocol_client.dart';
 class _MemStore extends SecureConfigStore {
   LightDeviceConfig? storedConfig;
   bool coolUnlocked = false;
+  DefaultTurnOnConfig defaultTurnOn = const DefaultTurnOnConfig();
+  List<CustomScene> customScenes = const [];
 
   _MemStore([this.storedConfig]);
 
@@ -34,6 +38,22 @@ class _MemStore extends SecureConfigStore {
   @override
   Future<void> saveCoolDaylightUnlocked(bool unlocked) async {
     coolUnlocked = unlocked;
+  }
+
+  @override
+  Future<DefaultTurnOnConfig> loadDefaultTurnOnConfig() async => defaultTurnOn;
+
+  @override
+  Future<void> saveDefaultTurnOnConfig(DefaultTurnOnConfig config) async {
+    defaultTurnOn = config;
+  }
+
+  @override
+  Future<List<CustomScene>> loadCustomScenes() async => customScenes;
+
+  @override
+  Future<void> saveCustomScenes(List<CustomScene> scenes) async {
+    customScenes = scenes;
   }
 }
 
@@ -115,6 +135,8 @@ class _FailingClient implements TuyaBulbClient, TuyaClientDiagnostics {
   int? lastRetcode;
   @override
   Map<String, dynamic> dpMap = const <String, dynamic>{};
+  @override
+  Map<String, dynamic>? lastRawDps;
 
   _FailingClient(this.config);
 

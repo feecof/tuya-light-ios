@@ -224,14 +224,22 @@ Root causes found & fixed:
 
 ## Phase 5 — Feature additions (owner sign-off required; pick subset)
 
-- [ ] **Custom scenes**: save/apply user presets (brightness+cct/rgb+mode), persisted
-      via `SecureConfigStore`; show in Whites/Colors panels + tray "More Scenes".
+- [x] **Custom scenes**: save/apply user presets (brightness+cct/rgb+mode), persisted
+      via `SecureConfigStore`; shown in Home `CustomScenesBar`, `DefaultTurnOnPanel`,
+      Windows tray `"My Scenes"` submenu, and synced to iOS `CustomSceneEntity`.
+- [x] **Default Turn-On Mode + Raw DPS diagnostics**: `DefaultTurnOnConfig` (with
+      optional night window) + Windows UDP `6666`/`6667` boot-beacon listener for
+      physical wall-switch recovery; `rawDps` + extra-DP detection surfaced in
+      `DiagnosticsPanel`.
 - [ ] **Multi-device support**: config becomes a list; device switcher in header.
       (Largest change — touches controller, store, setup, tray.)
 - [ ] **Schedules / countdown-off**: local timers in-app (Windows tray app can run
       in background; iOS needs background modes or won't fire reliably — document).
-- [ ] **Power-on state DP** ("remember last state", DPs 14/15 where present).
-- [ ] **iOS App Intents / Shortcuts** + optionally Lock Screen widget.
+- [ ] **Power-on state DP** ("remember last state", hardware DPs if firmware exposes them).
+- [x] **iOS App Intents / Shortcuts + Quick Actions**: native Swift Tuya LAN client
+      (`TuyaNativeLanClient.swift`) + `LightAppIntents.swift` (`RoomLightShortcutsProvider`
+      for presets, custom scenes, any white shade/Kelvin, any RGB color/hex) + Home
+      Screen Quick Actions in `SceneDelegate.swift`. (Lock Screen widget deferred.)
 - [ ] **Windows start-with-login** option (registry Run key via native channel).
 - [ ] **CI**: add `analyze + test` job (and Windows build job) alongside
       `ios-build.yml`.

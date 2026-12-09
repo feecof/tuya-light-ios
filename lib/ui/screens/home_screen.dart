@@ -6,6 +6,7 @@ import '../../services/light_controller.dart';
 import '../widgets/ambient_glow_canvas.dart';
 import '../widgets/color_presets_panel.dart';
 import '../widgets/connection_pill.dart';
+import '../widgets/custom_scenes_bar.dart';
 import '../widgets/power_hero_button.dart';
 import '../widgets/tactile_slider.dart';
 import '../widgets/white_presets_panel.dart';
@@ -107,6 +108,15 @@ class HomeScreen extends StatelessWidget {
                                   v.round(),
                                   isFinal: true,
                                 ),
+                              ),
+                              const SizedBox(height: 12),
+                              CustomScenesBar(
+                                scenes: controller.customScenes,
+                                state: s,
+                                onApplyScene: controller.applyCustomScene,
+                                onSaveCurrentScene:
+                                    controller.saveCurrentAsScene,
+                                onDeleteScene: controller.deleteCustomScene,
                               ),
                               const SizedBox(height: 16),
                               if (wideDesktop)

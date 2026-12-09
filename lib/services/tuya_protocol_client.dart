@@ -18,6 +18,10 @@ class BulbDpsSnapshot {
   final List<double>? hsv; // [h, s, v] 0..1
   final String? bulbType; // 'A', 'B', 'C', etc.
 
+  /// Raw DPS key/value map reported by the bulb (helpful for discovering
+  /// firmware-specific DPs such as countdown or power-on memory).
+  final Map<String, dynamic>? rawDps;
+
   const BulbDpsSnapshot({
     this.isOn,
     this.mode,
@@ -26,6 +30,7 @@ class BulbDpsSnapshot {
     this.rgb,
     this.hsv,
     this.bulbType,
+    this.rawDps,
   });
 }
 
@@ -82,6 +87,9 @@ abstract interface class TuyaClientDiagnostics {
 
   /// Current DP role→ID map used to build commands (e.g. switch→'20').
   Map<String, dynamic> get dpMap;
+
+  /// Raw DPS map from the most recent status response, or null if none yet.
+  Map<String, dynamic>? get lastRawDps;
 }
 
 /// Production Tuya LAN client supporting v3.1-v3.5 (AES-128-GCM for v3.5).
@@ -133,6 +141,7 @@ class LiveTuyaBulbClient implements TuyaBulbClient, TuyaClientDiagnostics {
 
   TuyaFailureKind? _lastFailure;
   int? _lastRetcode;
+  Map<String, dynamic>? _lastRawDps;
 
   @override
   TuyaFailureKind? get lastFailure => _lastFailure;
@@ -143,6 +152,9 @@ class LiveTuyaBulbClient implements TuyaBulbClient, TuyaClientDiagnostics {
   @override
   Map<String, dynamic> get dpMap =>
       Map<String, dynamic>.unmodifiable(_bulbHelper.dpset);
+
+  @override
+  Map<String, dynamic>? get lastRawDps => _lastRawDps;
 
   final Duration connectionTimeout;
   final Duration idleSocketTtl;
@@ -179,6 +191,7 @@ class LiveTuyaBulbClient implements TuyaBulbClient, TuyaClientDiagnostics {
         next.version != _config.version;
     _config = next;
     if (connectionChanged) {
+      _lastRawDps = null;
       unawaited(_closeSocketSafe());
       _rebuildHelper();
     }
@@ -375,6 +388,8 @@ class LiveTuyaBulbClient implements TuyaBulbClient, TuyaClientDiagnostics {
     }
 
     final dps = Map<String, dynamic>.from(normalized['dps'] as Map);
+    final rawSnapshot = Map<String, dynamic>.unmodifiable(dps);
+    _lastRawDps = rawSnapshot;
     // Let tinytuya's BulbDevice auto-detect Type A vs Type B vs Type C layout.
     _bulbHelper.bulbConfigured = false;
     _bulbHelper.detectBulb(response: {'dps': dps});
@@ -428,6 +443,7 @@ class LiveTuyaBulbClient implements TuyaBulbClient, TuyaClientDiagnostics {
       rgb: rgb,
       hsv: hsv,
       bulbType: _bulbHelper.bulbType,
+      rawDps: rawSnapshot,
     );
   }
 

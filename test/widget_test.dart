@@ -3,6 +3,8 @@ import 'package:flutter/foundation.dart'
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:tuya_light/app.dart';
+import 'package:tuya_light/models/custom_scene.dart';
+import 'package:tuya_light/models/default_turn_on_config.dart';
 import 'package:tuya_light/models/light_device_config.dart';
 import 'package:tuya_light/services/light_controller.dart';
 import 'package:tuya_light/services/secure_config_store.dart';
@@ -30,6 +32,19 @@ class _MemStore extends SecureConfigStore {
 
   @override
   Future<void> saveCoolDaylightUnlocked(bool unlocked) async {}
+
+  @override
+  Future<DefaultTurnOnConfig> loadDefaultTurnOnConfig() async =>
+      const DefaultTurnOnConfig();
+
+  @override
+  Future<void> saveDefaultTurnOnConfig(DefaultTurnOnConfig config) async {}
+
+  @override
+  Future<List<CustomScene>> loadCustomScenes() async => const [];
+
+  @override
+  Future<void> saveCustomScenes(List<CustomScene> scenes) async {}
 }
 
 class _StubClient implements TuyaBulbClient {

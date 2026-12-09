@@ -5,6 +5,7 @@ import 'services/desktop_tray_service.dart';
 import 'services/light_controller.dart';
 import 'ui/screens/home_screen.dart';
 import 'ui/screens/setup_screen.dart';
+import 'ui/widgets/default_turn_on_panel.dart';
 import 'ui/widgets/diagnostics_panel.dart';
 
 class TuyaLightApp extends StatefulWidget {
@@ -85,6 +86,11 @@ class _TuyaLightAppState extends State<TuyaLightApp> with WidgetsBindingObserver
                     key: const ValueKey('setup_screen'),
                     initialConfig: widget.controller.config,
                     canCancel: widget.controller.hasConfig,
+                    defaultTurnOn: widget.controller.hasConfig
+                        ? DefaultTurnOnPanel(
+                            controller: widget.controller,
+                          )
+                        : null,
                     diagnostics: widget.controller.hasConfig
                         ? DiagnosticsPanel(
                             controller: widget.controller,

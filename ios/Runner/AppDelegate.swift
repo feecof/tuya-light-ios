@@ -12,5 +12,7 @@ import UIKit
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    TuyaNativeStore.shared.attachChannel(registry: engineBridge.pluginRegistry)
+    TuyaNativeStore.shared.refreshQuickActions()
   }
 }

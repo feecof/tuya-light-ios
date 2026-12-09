@@ -95,6 +95,10 @@ class _DiagnosticsPanelState extends State<DiagnosticsPanel> {
         ? '—'
         : dp.entries.map((e) => '${e.key}:${e.value}').join('  ');
 
+    final rawDps = diag?.lastRawDps;
+    final rawSummary = _formatRawDps(rawDps);
+    final extraDps = _findExtraDpIds(rawDps, dp);
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -114,8 +118,66 @@ class _DiagnosticsPanelState extends State<DiagnosticsPanel> {
         ),
         _DiagRow(label: 'Last LAN scan', value: s.lastScanResult ?? '—'),
         _DiagRow(label: 'DP map', value: dpSummary, stacked: true),
+        _DiagRow(label: 'Raw DPS', value: rawSummary, stacked: true),
+        if (extraDps.isNotEmpty)
+          _DiagRow(
+            label: 'Extra DPs',
+            value: extraDps.join(', '),
+          ),
+        Align(
+          alignment: Alignment.centerRight,
+          child: TextButton.icon(
+            onPressed: () => widget.controller.refreshStatus(
+              allowDiscoveryFallback: true,
+              force: true,
+            ),
+            icon: const Icon(Icons.refresh_rounded, size: 15),
+            label: const Text(
+              'Refresh DPS',
+              style: TextStyle(fontSize: 11.5),
+            ),
+            style: TextButton.styleFrom(
+              foregroundColor: const Color(0xFF66A3FF),
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+            ),
+          ),
+        ),
       ],
     );
+  }
+
+  static String _formatRawDps(Map<String, dynamic>? rawDps) {
+    if (rawDps == null || rawDps.isEmpty) return '—';
+    final keys = rawDps.keys.toList()
+      ..sort((a, b) {
+        final ai = int.tryParse(a);
+        final bi = int.tryParse(b);
+        if (ai != null && bi != null) return ai.compareTo(bi);
+        return a.compareTo(b);
+      });
+    return keys.map((k) => '$k: ${rawDps[k]}').join('  ');
+  }
+
+  static List<String> _findExtraDpIds(
+    Map<String, dynamic>? rawDps,
+    Map<String, dynamic>? dpMap,
+  ) {
+    if (rawDps == null || rawDps.isEmpty) return const [];
+    final mappedIds = <String>{
+      if (dpMap != null)
+        for (final entry in dpMap.entries)
+          if (!entry.key.startsWith('value_') && entry.value != null)
+            entry.value.toString(),
+    };
+    final extras = rawDps.keys.where((k) => !mappedIds.contains(k)).toList()
+      ..sort((a, b) {
+        final ai = int.tryParse(a);
+        final bi = int.tryParse(b);
+        if (ai != null && bi != null) return ai.compareTo(bi);
+        return a.compareTo(b);
+      });
+    return extras;
   }
 
   static String _statusLabel(

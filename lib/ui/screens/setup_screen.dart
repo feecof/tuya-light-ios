@@ -13,6 +13,9 @@ class SetupScreen extends StatefulWidget {
   final Future<void> Function()? onClearConfig;
   final VoidCallback? onCancel;
 
+  /// Optional Default Turn-On Mode card, shown when editing an existing config.
+  final Widget? defaultTurnOn;
+
   /// Optional Diagnostics card (Phase 4), shown when editing an existing
   /// config. Built by the parent so the screen stays controller-agnostic.
   final Widget? diagnostics;
@@ -25,6 +28,7 @@ class SetupScreen extends StatefulWidget {
     this.onScanIp,
     this.onClearConfig,
     this.onCancel,
+    this.defaultTurnOn,
     this.diagnostics,
   });
 
@@ -535,6 +539,10 @@ class _SetupScreenState extends State<SetupScreen> {
                         ],
                       ),
                     ),
+                    if (widget.defaultTurnOn != null) ...[
+                      const SizedBox(height: 12),
+                      widget.defaultTurnOn!,
+                    ],
                     if (widget.diagnostics != null) ...[
                       const SizedBox(height: 12),
                       widget.diagnostics!,
