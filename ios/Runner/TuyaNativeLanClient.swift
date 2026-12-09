@@ -504,7 +504,7 @@ final class TuyaNativeLanClient: @unchecked Sendable {
         }
         let conn = NWConnection(host: host, port: port, using: params)
 
-        try await withTimeout(seconds: timeout) {
+        try await Self.withTimeout(seconds: timeout) {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
                 let box = OnceContinuation(cont)
                 conn.stateUpdateHandler = { state in
@@ -923,7 +923,7 @@ final class TuyaNativeLanClient: @unchecked Sendable {
     // MARK: - Low-level Socket & Crypto Helpers
 
     private func sendRaw(conn: NWConnection, data: Data) async throws {
-        try await withTimeout(seconds: 2.0) {
+        try await Self.withTimeout(seconds: 2.0) {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
                 let box = OnceContinuation(cont)
                 conn.send(content: data, completion: .contentProcessed { err in
@@ -938,7 +938,7 @@ final class TuyaNativeLanClient: @unchecked Sendable {
     }
 
     private func receiveExact(conn: NWConnection, count: Int, timeout: TimeInterval) async throws -> Data {
-        try await withTimeout(seconds: timeout) {
+        try await Self.withTimeout(seconds: timeout) {
             var collected = Data()
             while collected.count < count {
                 let remaining = count - collected.count
@@ -964,7 +964,7 @@ final class TuyaNativeLanClient: @unchecked Sendable {
         }
     }
 
-    private func withTimeout<T: Sendable>(
+    private static func withTimeout<T: Sendable>(
         seconds: TimeInterval,
         operation: @escaping @Sendable () async throws -> T
     ) async throws -> T {
