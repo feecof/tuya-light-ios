@@ -179,7 +179,7 @@ struct ToggleLightIntent: AppIntent {
         try await TuyaNativeLanClient.executeWithStoredConfig { client, layout in
             turnedOn = try await client.togglePower(layout: layout)
         }
-        return .result(dialog: turnedOn ? "Turned the light on." : "Turned the light off.")
+        return .result(dialog: IntentDialog(turnedOn ? "Turned the light on." : "Turned the light off."))
     }
 }
 
@@ -205,7 +205,7 @@ struct SetLightPresetIntent: AppIntent {
                 try await client.setColor(r: scaled.r, g: scaled.g, b: scaled.b, layout: layout)
             }
         }
-        return .result(dialog: "Set light to \(preset.spokenLabel).")
+        return .result(dialog: IntentDialog("Set light to \(preset.spokenLabel)."))
     }
 }
 
@@ -235,7 +235,7 @@ struct ApplyCustomSceneIntent: AppIntent {
                 )
             }
         }
-        return .result(dialog: "Activated \(matched.name).")
+        return .result(dialog: IntentDialog("Activated \(matched.name)."))
     }
 }
 
@@ -245,10 +245,7 @@ struct SetWhiteLightIntent: AppIntent {
     static var description = IntentDescription("Sets the light to any white shade, Kelvin temperature (2700K–6500K), or warmth percentage.")
     static var openAppWhenRun: Bool = false
 
-    @Parameter(
-        title: "White Shade",
-        requestValueDialog: IntentDialog("Which white shade or Kelvin (for example warm glow, 3000K, or daylight)?")
-    )
+    @Parameter(title: "White Shade")
     var shade: String
 
     @Parameter(title: "Brightness")
@@ -274,7 +271,7 @@ struct SetWhiteLightIntent: AppIntent {
                 )
             }
         }
-        return .result(dialog: "Set light to \(shade) at \(targetBrightness)% brightness.")
+        return .result(dialog: IntentDialog("Set light to \(shade) at \(targetBrightness)% brightness."))
     }
 }
 
@@ -284,10 +281,7 @@ struct SetColorLightIntent: AppIntent {
     static var description = IntentDescription("Sets the light to any RGB color by name (red, lavender, teal…) or #RRGGBB hex.")
     static var openAppWhenRun: Bool = false
 
-    @Parameter(
-        title: "Color",
-        requestValueDialog: IntentDialog("Which color or hex code (for example red, sunset peach, cyan, or #FF6B2B)?")
-    )
+    @Parameter(title: "Color")
     var color: String
 
     @Parameter(title: "Brightness")
@@ -302,7 +296,7 @@ struct SetColorLightIntent: AppIntent {
         try await TuyaNativeLanClient.executeWithStoredConfig { client, layout in
             try await client.setColor(r: scaled.r, g: scaled.g, b: scaled.b, layout: layout)
         }
-        return .result(dialog: "Set light to \(color) at \(targetBrightness)% brightness.")
+        return .result(dialog: IntentDialog("Set light to \(color) at \(targetBrightness)% brightness."))
     }
 }
 
@@ -312,10 +306,7 @@ struct SetLightBrightnessIntent: AppIntent {
     static var description = IntentDescription("Adjusts brightness (1–100%) in the light's current white or color mode.")
     static var openAppWhenRun: Bool = false
 
-    @Parameter(
-        title: "Brightness",
-        requestValueDialog: IntentDialog("What brightness percentage from 1 to 100?")
-    )
+    @Parameter(title: "Brightness")
     var brightness: Int
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
@@ -323,12 +314,13 @@ struct SetLightBrightnessIntent: AppIntent {
         try await TuyaNativeLanClient.executeWithStoredConfig { client, layout in
             try await client.setBrightness(target, layout: layout)
         }
-        return .result(dialog: "Set brightness to \(target)%.")
+        return .result(dialog: IntentDialog("Set brightness to \(target)%."))
     }
 }
 
 @available(iOS 16.0, *)
 struct RoomLightShortcutsProvider: AppShortcutsProvider {
+    @AppShortcutsBuilder
     static var appShortcuts: [AppShortcut] {
         AppShortcut(
             intent: TurnOnLightIntent(),

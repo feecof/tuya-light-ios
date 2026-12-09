@@ -45,7 +45,7 @@ struct NativeCustomScene: Codable, Hashable {
     }
 }
 
-final class TuyaNativeStore {
+final class TuyaNativeStore: @unchecked Sendable {
     static let shared = TuyaNativeStore()
 
     private let keychainService = "com.local.tuya.tuyaLight.native"

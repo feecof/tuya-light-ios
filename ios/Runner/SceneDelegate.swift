@@ -19,6 +19,6 @@ class SceneDelegate: FlutterSceneDelegate {
         completionHandler: @escaping (Bool) -> Void
     ) {
         TuyaNativeStore.shared.enqueueOrDispatchQuickAction(shortcutItem.type)
-        completionHandler(true)
+        super.windowScene(windowScene, performActionFor: shortcutItem, completionHandler: completionHandler)
     }
 }

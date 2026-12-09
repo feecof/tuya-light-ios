@@ -244,7 +244,7 @@ private final class OnceContinuation<T>: @unchecked Sendable {
     }
 }
 
-private struct TuyaDpLayout {
+struct TuyaDpLayout {
     let type: String
     let switchDp: String
     let modeDp: String?
@@ -312,7 +312,7 @@ private struct TuyaDpLayout {
 
 /// Self-contained Tuya LAN client (v3.1-v3.5) for iOS Siri AppIntents so voice
 /// commands run in the background without starting the Flutter engine.
-final class TuyaNativeLanClient {
+final class TuyaNativeLanClient: @unchecked Sendable {
     private static let cmdSessStart: UInt32 = 3
     private static let cmdSessResp: UInt32 = 4
     private static let cmdSessFinish: UInt32 = 5
@@ -964,7 +964,10 @@ final class TuyaNativeLanClient {
         }
     }
 
-    private func withTimeout<T>(seconds: TimeInterval, operation: @escaping () async throws -> T) async throws -> T {
+    private func withTimeout<T: Sendable>(
+        seconds: TimeInterval,
+        operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
         try await withThrowingTaskGroup(of: T.self) { group in
             group.addTask { try await operation() }
             group.addTask {
